@@ -171,6 +171,17 @@ class AutoHop(unittest.TestCase):
         self.assertEqual((calls, attached), ([], []))
         self.assertIn("/exit", out)
 
+    def test_ticket_query_picks_the_newest_session_of_that_ticket(self):
+        sessions = [
+            {"session_id": "a", "title": "LAB-17/1.009: Monolith", "last_ts": "2026-12-30T10:00"},
+            {"session_id": "b", "title": "LAB-170/1.020: Other", "last_ts": "2026-12-31T09:00"},
+            {"session_id": "c", "title": "LAB-17/1.013: Monolith", "last_ts": "2026-12-31T03:00"},
+            {"session_id": "d", "title": "LAB-17/1.012: Monolith", "last_ts": "2026-12-31T08:00"},
+        ]
+        self.assertEqual(ccs._find_hop_session(sessions, "LAB-17")["session_id"], "c")
+        self.assertEqual(ccs._find_hop_session(sessions, "lab-17/1")["session_id"], "c")
+        self.assertEqual(ccs._find_hop_session(sessions, "Monolith")["session_id"], "d")  # text: newest activity
+
     def test_mode_is_passed_through(self):
         self.agents([])
         _, calls = self.run_hop(mode="default")

@@ -2934,10 +2934,27 @@ def _find_hop_session(sessions, query=None, current_id=None, cwd=None):
         for s, t in titled:
             if t == q:
                 return s
-        for s, t in titled:
-            if q in t:
-                return s
-        return None
+        # A ticket ("LAB-17") or ticket/phase ("LAB-17/2"): that ticket exactly (not LAB-170),
+        # the highest phase and session number wins (the newest of the chain).
+        mt = re.match(r'^([a-z][a-z0-9]*-\d+)(?:/(\d+))?$', q)
+        if mt:
+            best = None
+            for s, _ in titled:
+                g = _parse_title(_strip_wrapping_quotes(s.get('title') or '')) or {}
+                if (g.get('ticket') or '').lower() != mt.group(1):
+                    continue
+                if mt.group(2) and str(g.get('phase')) != mt.group(2):
+                    continue
+                try:
+                    key = (int(g.get('phase') or 0), int(g.get('session') or 0), s.get('last_ts') or '')
+                except ValueError:
+                    key = (0, 0, s.get('last_ts') or '')
+                if best is None or key > best[0]:
+                    best = (key, s)
+            if best:
+                return best[1]
+        hits = [s for s, t in titled if q in t]  # free text: the most recently active match
+        return max(hits, key=lambda s: s.get('last_ts') or '') if hits else None
     if current_id:
         for s in sessions:
             if current_id in (s['session_id'], pathlib.Path(s.get('transcript', '')).stem):

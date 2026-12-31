@@ -23,14 +23,14 @@ Usage:
                                              Remove a worktree and its branch when no work is lost
     cc-sessions hop --bg [--handoff F]       Start the next session in the background, then stop
                                              this one (automatic hop; --mode sets its permission mode)
-    cc-sessions watch TICKET[/N]             Follow a hop chain in this terminal (claude attach,
-                                             re-attaches to each successor)
-    cc-sessions run "T/N.S: Title" [prompt]  Start a background session and watch its chain here
+    cc-sessions attach TICKET[/N]            Open a ticket's newest session in this terminal (claude
+                                             attach) and re-attach after each hop (old name: watch)
+    cc-sessions run "T/N.S: Title" [prompt]  Start a background session and attach to its chain here
                                              (a grind chain: every finished round hops)
     cc-sessions pipeline start TICKET "goal" Run plan, plan-check, develop, review, qa, handoff,
                                              each stage in a fresh background session
     cc-sessions pipeline status [TICKET]     Show the stages and verdicts
-    (csm new starts sessions the same way: background + watch, so hops stay in the tab;
+    (csm new starts sessions the same way: background + attach, so hops stay in the tab;
      csm new --fg or "sessions": {"background": false} = plain claude in the terminal)
     cc-sessions completion zsh|bash          Print shell completion (csm new <TAB>)
     cc-sessions hop [TITLE|ID] [--handoff FILE] [--message TEXT] [--dry-run]
@@ -53,7 +53,7 @@ CLAUDE_DIR = pathlib.Path.home() / ".claude"
 PROJECTS_DIR = CLAUDE_DIR / "projects"
 INDEX_FILE = CLAUDE_DIR / "task-index.jsonl"
 # A hop that ends a terminal session leaves <shell pid> here with the chain's ticket; the
-# shell's prompt hook (zsh precmd, see INSTALLATION.md) then runs `csm watch` in that tab.
+# shell's prompt hook (zsh precmd, see INSTALLATION.md) then runs `csm attach` in that tab.
 HOP_PENDING_DIR = str(CLAUDE_DIR / "csm" / "hop-pending")
 # Grind chains (csm run): <short session id>.json marks a session whose finished rounds
 # (a new Timeline line in its task log) make it hop; the marker moves to each successor.
@@ -2726,7 +2726,7 @@ def cmd_new(text):
 
 def _start_new(full_title, foreground=None):
     """Start a session. Default: a Claude Code background session that this terminal then
-    watches (csm watch), so its hops continue in the same tab; foreground (csm new --fg, or
+    attaches to (csm attach), so its hops continue in the same tab; foreground (csm new --fg, or
     "sessions": {"background": false} in csm.json): plain `claude -n` in this terminal."""
     print(f"→ {full_title}", file=sys.stderr)
     if foreground is None:
@@ -2741,7 +2741,7 @@ def _start_new(full_title, foreground=None):
         print(f"csm: could not start {full_title}: {(r.stderr or r.stdout).strip()}", file=sys.stderr)
         sys.exit(1)
     g = _parse_title(full_title) or {}
-    cmd_watch(f"{g['ticket']}/{g['phase']}" if g.get('ticket') and g.get('phase') else full_title.split(':')[0])
+    cmd_attach(f"{g['ticket']}/{g['phase']}" if g.get('ticket') and g.get('phase') else full_title.split(':')[0])
 
 
 def cmd_new_pick():
@@ -2940,7 +2940,7 @@ def _hop_session(match, dry_run=False, handoff=None, message=None, background=Fa
     """Start (or, with dry_run, print the command for) the continuation of a session.
     background: start it as a Claude Code background session (`claude --bg`), then stop the
     session that hops (when it is this one), so a chain of sessions runs without a person;
-    `csm watch TICKET` follows the chain in a terminal."""
+    `csm attach TICKET` follows the chain in a terminal."""
     title = match.get('title') or 'Untitled'
     new_title = _bump_version(title)
     transcript = match.get('transcript', '')
@@ -2993,7 +2993,7 @@ def _end_session(session_id, ticket):
     terminal tab) with SIGTERM to its claude process; both run the SessionEnd hooks."""
     me = next((a for a in _agents() if a.get('sessionId') == session_id), None)
     if me and me.get('kind') == 'background' and me.get('id'):
-        print(f"stopping this session ({me['id']}); `csm watch {ticket}` follows the chain")
+        print(f"stopping this session ({me['id']}); `csm attach {ticket}` follows the chain")
         sys.stdout.flush()
         subprocess.run(['claude', 'stop', me['id']])
     elif me and me.get('pid'):
@@ -3003,16 +3003,16 @@ def _end_session(session_id, ticket):
             os.makedirs(HOP_PENDING_DIR, exist_ok=True)
             pathlib.Path(HOP_PENDING_DIR, shell).write_text(ticket + "\n")
         print(f"ending this session (pid {me['pid']}); it continues in the background. "
-              f"In this tab: csm watch {ticket} (runs by itself with the zsh hook)")
+              f"In this tab: csm attach {ticket} (runs by itself with the zsh hook)")
         sys.stdout.flush()
         os.kill(int(me['pid']), signal.SIGTERM)
     else:
-        print(f"could not find this session in `claude agents`; type /exit, then: csm watch {ticket}")
+        print(f"could not find this session in `claude agents`; type /exit, then: csm attach {ticket}")
 
 
 def cmd_run(args):
     """csm run "TICKET/N.S: Title" ["first prompt"]: start a background session and follow its
-    hop chain in this terminal (csm watch TICKET/N)."""
+    hop chain in this terminal (csm attach TICKET/N)."""
     if not args:
         print('Usage: csm run "TICKET/N.S: Title" ["first prompt"]', file=sys.stderr)
         sys.exit(1)
@@ -3027,7 +3027,7 @@ def cmd_run(args):
     if short and g.get('ticket'):
         _mark_grind(short.group(1), g['ticket'], os.getcwd())
     prefix = f"{g['ticket']}/{g['phase']}" if g.get('ticket') and g.get('phase') else title.split(':')[0]
-    cmd_watch(prefix)
+    cmd_attach(prefix)
 
 
 def _mark_grind(short_id, ticket, cwd, hops=0):
@@ -3117,8 +3117,8 @@ def _chain_head(agents, prefix):
     return max(live, key=lambda x: x[0])[1] if live else None
 
 
-def cmd_watch(prefix, wait=180):
-    """csm watch TICKET[/N]: attach this terminal to the newest live session of the chain; when
+def cmd_attach(prefix, wait=180):
+    """csm attach TICKET[/N]: attach this terminal to the newest live session of the chain; when
     it hops (stops itself), attach to its successor; ends when no successor shows up."""
     seen = set()
     while True:
@@ -3130,21 +3130,21 @@ def cmd_watch(prefix, wait=180):
             head = None
             time.sleep(3)
         if not head:
-            print(f"csm watch: no new session of {prefix} within {wait}s; done.")
+            print(f"csm attach: no new session of {prefix} within {wait}s; done.")
             return
         seen.add(head['id'])
         print(f"→ attaching {head.get('name')} ({head['id']})", file=sys.stderr)
         subprocess.run(['claude', 'attach', head['id']])
         again = _chain_head(_agents(), prefix)
         if again and again['id'] == head['id']:
-            print(f"csm watch: you left {head.get('name')}; it keeps running (claude attach {head['id']}).")
+            print(f"csm attach: you left {head.get('name')}; it keeps running (claude attach {head['id']}).")
             return
 
 
 # ── Shell completion ────────────────────────────────────────────────
 
 CACHE_TTL = 600  # seconds before completion triggers a background refresh
-_SUBCOMMANDS = ['new', 'hop', 'run', 'watch', 'pipeline', 'worktree', 'worktrees', 'tasks', 'connections', 'status', 'note', 'del', 'config', 'completion']
+_SUBCOMMANDS = ['new', 'hop', 'run', 'attach', 'pipeline', 'worktree', 'worktrees', 'tasks', 'connections', 'status', 'note', 'del', 'config', 'completion']
 
 
 def _cache_age(conn):
@@ -3357,11 +3357,11 @@ def main():
             print(f"csm round-check: {e}", file=sys.stderr)
     elif cmd == 'run':
         cmd_run(args[1:])
-    elif cmd == 'watch':
+    elif cmd in ('attach', 'watch'):  # watch = the old name
         if len(args) < 2:
-            print("Usage: csm watch TICKET[/N]", file=sys.stderr)
+            print("Usage: csm attach TICKET[/N]", file=sys.stderr)
             sys.exit(1)
-        cmd_watch(args[1], wait=int(os.environ.get('CSM_WATCH_WAIT') or 180))
+        cmd_attach(args[1], wait=int(os.environ.get('CSM_ATTACH_WAIT') or os.environ.get('CSM_WATCH_WAIT') or 180))
     elif cmd == 'tasks':
         conn, rest = None, []
         it = iter(args[1:])

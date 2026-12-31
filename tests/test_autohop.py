@@ -83,8 +83,8 @@ class AutoHop(unittest.TestCase):
         out, calls = self.run_hop()
         self.assertEqual(proc.wait(timeout=5), -signal.SIGTERM)
         self.assertNotIn("stop abcdef12", calls)
-        self.assertIn("csm watch SET-7", out)
-        # the tab's shell (the claude process's parent) gets a marker: its zsh hook runs csm watch
+        self.assertIn("csm attach SET-7", out)
+        # the tab's shell (the claude process's parent) gets a marker: its zsh hook runs csm attach
         marker = pathlib.Path(ccs.HOP_PENDING_DIR, str(os.getpid()))
         self.assertEqual(marker.read_text().strip(), "SET-7")
 
@@ -92,30 +92,30 @@ class AutoHop(unittest.TestCase):
         _, calls = self.run_hop()
         self.assertRegex(calls[0], r"--permission-mode auto ──── hop: SET-7/2\.003 → SET-7/2\.004 at \d\d:\d\d ────")
 
-    def test_run_starts_a_chain_and_watches_it(self):
+    def test_run_starts_a_chain_and_attaches_to_it(self):
         watched = []
-        orig = ccs.cmd_watch
-        ccs.cmd_watch = lambda prefix, wait=180: watched.append(prefix)
+        orig = ccs.cmd_attach
+        ccs.cmd_attach = lambda prefix, wait=180: watched.append(prefix)
         try:
             out = io.StringIO()
             with redirect_stdout(out), redirect_stderr(out):
                 ccs.cmd_run(["SET-9/1.001: Long job", "Do the long job"])
         finally:
-            ccs.cmd_watch = orig
+            ccs.cmd_attach = orig
         calls = self.log.read_text().splitlines()
         self.assertEqual(calls[0], "--bg -n SET-9/1.001: Long job --permission-mode auto Do the long job")
         self.assertEqual(watched, ["SET-9/1"])
 
-    def test_new_session_starts_in_background_and_is_watched(self):
+    def test_new_session_starts_in_background_and_is_attached(self):
         watched = []
-        orig = ccs.cmd_watch
-        ccs.cmd_watch = lambda prefix, wait=180: watched.append(prefix)
+        orig = ccs.cmd_attach
+        ccs.cmd_attach = lambda prefix, wait=180: watched.append(prefix)
         try:
             out = io.StringIO()
             with redirect_stdout(out), redirect_stderr(out):
                 ccs._start_new("SET-9/2.001: New thing")
         finally:
-            ccs.cmd_watch = orig
+            ccs.cmd_attach = orig
         self.assertEqual(self.log.read_text().splitlines()[0], "--bg -n SET-9/2.001: New thing --permission-mode auto")
         self.assertEqual(watched, ["SET-9/2"])
 

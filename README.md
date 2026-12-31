@@ -176,16 +176,16 @@ transcript and, if `--handoff` is given, also the handoff doc, then continue.
 ### Automatic hop (sessions that continue by themselves)
 
 ```bash
-csm run "SET-123/1.001: Long job" "Do the long job"   # start a background session, watch it here
+csm run "SET-123/1.001: Long job" "Do the long job"   # start a background session, attach to it here
 csm hop --bg --handoff HANDOFF.md                      # inside a session: start the next one, end this one
-csm watch SET-123                                      # follow a chain in any terminal
+csm attach SET-123                                      # open a ticket's chain in any terminal
 ```
 
 `csm hop --bg` starts the next session as a Claude Code background session
 (`claude --bg`, same folder, bumped name, `--permission-mode auto` or `--mode X`)
 whose first line reads `──── hop: SET-123/1.003 → SET-123/1.004 at HH:MM ────`,
 then ends the session that hops: a background session with `claude stop`, a
-terminal session with SIGTERM (both run the SessionEnd hooks). `csm watch`
+terminal session with SIGTERM (both run the SessionEnd hooks). `csm attach`
 attaches the terminal (`claude attach`) to the newest live session of the chain
 and re-attaches to each successor. Needs a Claude Code version with background
 sessions (`claude --bg`, `claude agents --json`).
@@ -217,7 +217,7 @@ first message.
 csm worktree new SET-123 && cd <the printed folder>   # optional: work on branch SET-123/N
 csm pipeline start SET-123 "Add saved searches to the API"
 csm pipeline status SET-123      # stages, verdicts, current session (no ticket: all of this repo)
-csm watch SET-123                # follow the stage sessions in a terminal
+csm attach SET-123                # follow the stage sessions in a terminal
 ```
 
 `start` makes the state folder `~/.claude/csm/pipelines/<repo>/<TICKET>/`

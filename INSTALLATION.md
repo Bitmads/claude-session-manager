@@ -269,8 +269,8 @@ claude plugin test mods/hop-prompt
 
 ## 10. Automatic hops in every terminal tab (optional)
 
-`csm new` starts sessions as Claude Code background sessions and watches them
-in the tab (`csm watch`), so a hop (`csm hop --bg`) continues in the same tab.
+`csm new` starts sessions as Claude Code background sessions and attaches the
+tab to them (`csm attach`), so a hop (`csm hop --bg`) continues in the same tab.
 For tabs where you ran plain `claude`, add this to `~/.zshrc`: when a hop ends
 the session in a tab, the tab follows the chain by itself.
 
@@ -280,7 +280,7 @@ _csm_hop_follow() {
   [[ -f $f ]] || return 0
   local t=$(<$f)
   rm -f -- $f
-  python3 /path/to/cc-sessions watch "$t"
+  python3 /path/to/cc-sessions attach "$t"
 }
 autoload -Uz add-zsh-hook && add-zsh-hook precmd _csm_hop_follow
 ```

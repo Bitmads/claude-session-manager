@@ -281,6 +281,11 @@ class Pipeline(unittest.TestCase):
         self.assertIn("SET-7/2.003: Add saved searches to the API [develop]", out)
         self.assertIn("running", out)
 
+    def test_status_by_ticket_works_from_any_folder(self):
+        self.run_to("develop")
+        out = self.quiet(pipeline.status, "SET-7", "/")
+        self.assertIn("SET-7/2.003: Add saved searches to the API [develop]", out)
+
     def test_every_stage_has_a_prompt_template(self):
         for stage in pipeline.PIPELINE["order"]:
             text = pipeline.stage_prompt_template(stage)

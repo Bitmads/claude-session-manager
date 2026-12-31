@@ -314,6 +314,9 @@ def status(ticket=None, cwd=None):
     base = _root() / _repo_name(cwd)
     dirs = [base / ticket] if ticket else sorted(p.parent for p in base.glob("*/state.json"))
     dirs = [d for d in dirs if (d / "state.json").exists()]
+    if ticket and not dirs:
+        # by ticket from any folder: look in every project's pipelines
+        dirs = sorted(p.parent for p in _root().glob(f"*/{ticket}/state.json"))
     if not dirs:
         print(f"no pipeline{' for ' + ticket if ticket else ''} in {base}")
         return

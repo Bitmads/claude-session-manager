@@ -11,7 +11,7 @@ VHS GIF. Silent with on-screen text captions (lands sound-off). 16:9, 1080p.
 | 3–6s | **Turn** | "csm groups them by task." | `csm` launches → clean grouped picker fades in |
 | 6–14s | **Demo: browse** | "Status at a glance. Context usage. Live." | Cursor moves down the grouped list; status icons + context bars highlighted with a zoom |
 | 14–22s | **Demo: find** | "Fuzzy-find across every project." | Type `oauth` → list filters; Tab toggles Current/All |
-| 22–30s | **Demo: organize** | "Rename, set status, take notes — without leaving the picker." | Ctrl+E rename, Ctrl+S status cycle, detail panel with the note |
+| 22–30s | **Demo: organize** | "Rename, set status, take notes — without leaving the picker." | Alt+R rename, Alt+S status cycle, detail panel with the note |
 | 30–38s | **Demo: continue** | "Out of context? /hop into a fresh session — same thread, new title." | Show `/hop` producing the bumped `claude -n` command |
 | 38–45s | **CTA** | "csm — your Claude Code sessions, organized.  github.com/Bitmads/claude-session-manager" | Logo/title card, repo URL, "pip-free · stdlib only" |
 

@@ -130,6 +130,47 @@ class AutoHop(unittest.TestCase):
             ccs.os.execvp = orig
         self.assertEqual(seen, [["claude", "-n", "SET-9/2.001: New thing"]])
 
+    def resume(self, agents):
+        self.agents(agents)
+        attached = []
+        orig_scan, orig_attach = ccs.scan_transcripts, ccs.cmd_attach
+        ccs.scan_transcripts = lambda: [self.match]
+        ccs.cmd_attach = lambda prefix, wait=180: attached.append(prefix)
+        out = io.StringIO()
+        try:
+            with redirect_stdout(out), redirect_stderr(out):
+                try:
+                    ccs.cmd_resume("SET-7")
+                except SystemExit:
+                    pass
+        finally:
+            ccs.scan_transcripts, ccs.cmd_attach = orig_scan, orig_attach
+        calls = self.log.read_text().splitlines() if self.log.exists() else []
+        return out.getvalue(), [c for c in calls if not c.startswith("agents")], attached
+
+    def test_resume_an_ended_terminal_session_in_the_background_with_its_name(self):
+        out, calls, attached = self.resume([])
+        self.assertEqual(calls, [f"--bg --resume {self.match['session_id']} -n SET-7/2.003: Saves --permission-mode auto"])
+        self.assertEqual(attached, ["SET-7/2"])
+
+    def test_resume_a_stopped_background_session_without_flags(self):
+        out, calls, attached = self.resume([{"id": "abcdef12", "kind": "background", "state": "stopped",
+                                             "sessionId": self.match["session_id"], "name": self.match["title"]}])
+        self.assertEqual(calls, [f"--bg --resume {self.match['session_id']}"])
+        self.assertEqual(attached, ["SET-7/2"])
+
+    def test_resume_a_running_background_session_just_attaches(self):
+        out, calls, attached = self.resume([{"id": "abcdef12", "kind": "background", "status": "idle",
+                                             "sessionId": self.match["session_id"], "name": self.match["title"]}])
+        self.assertEqual(calls, [])
+        self.assertEqual(attached, ["SET-7/2"])
+
+    def test_resume_refuses_a_session_still_open_in_a_terminal(self):
+        out, calls, attached = self.resume([{"kind": "interactive", "status": "idle", "pid": 1,
+                                             "sessionId": self.match["session_id"], "name": self.match["title"]}])
+        self.assertEqual((calls, attached), ([], []))
+        self.assertIn("/exit", out)
+
     def test_mode_is_passed_through(self):
         self.agents([])
         _, calls = self.run_hop(mode="default")

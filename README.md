@@ -179,6 +179,8 @@ transcript and, if `--handoff` is given, also the handoff doc, then continue.
 csm run "SET-123/1.001: Long job" "Do the long job"   # start a background session, attach to it here
 csm hop --bg --handoff HANDOFF.md                      # inside a session: start the next one, end this one
 csm attach SET-123                                      # open a ticket's chain in any terminal
+csm resume SET-123                                      # after /exit in an old tab: continue that session
+                                                        # in the background (same conversation, id, name), attach
 ```
 
 `csm hop --bg` starts the next session as a Claude Code background session

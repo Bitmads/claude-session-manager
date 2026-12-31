@@ -173,6 +173,23 @@ Claude session. Its opening prompt tells Claude to read the previous
 transcript and, if `--handoff` is given, also the handoff doc, then continue.
 `--message` text is appended under "Message from the user for this session:".
 
+### Automatic hop (sessions that continue by themselves)
+
+```bash
+csm run "SET-123/1.001: Long job" "Do the long job"   # start a background session, watch it here
+csm hop --bg --handoff HANDOFF.md                      # inside a session: start the next one, end this one
+csm watch SET-123                                      # follow a chain in any terminal
+```
+
+`csm hop --bg` starts the next session as a Claude Code background session
+(`claude --bg`, same folder, bumped name, `--permission-mode auto` or `--mode X`)
+whose first line reads `──── hop: SET-123/1.003 → SET-123/1.004 at HH:MM ────`,
+then ends the session that hops: a background session with `claude stop`, a
+terminal session with SIGTERM (both run the SessionEnd hooks). `csm watch`
+attaches the terminal (`claude attach`) to the newest live session of the chain
+and re-attaches to each successor. Needs a Claude Code version with background
+sessions (`claude --bg`, `claude agents --json`).
+
 The `/hop` skill does three things in the current session before hopping:
 
 1. Updates READMEs, plan files, docs, and comments to reflect the whole session.

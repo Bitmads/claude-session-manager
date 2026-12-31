@@ -2,6 +2,9 @@
 import importlib.machinery
 import importlib.util
 import io
+import json
+import signal
+import subprocess
 import os
 import pathlib
 import stat
@@ -16,9 +19,10 @@ ccs = importlib.util.module_from_spec(_spec)
 _loader.exec_module(ccs)
 
 FAKE = """#!/bin/sh
-printf '%s\\n' "$*" >> "$FAKE_LOG"
+printf '%s' "$*" | tr '\\n' '|' >> "$FAKE_LOG"; echo >> "$FAKE_LOG"
 if [ "$1" = "--bg" ]; then echo "backgrounded · beef1234 · $3"; fi
 if [ "$1" = "stop" ]; then echo "stopped $2"; fi
+if [ "$1" = "agents" ]; then cat "$FAKE_AGENTS"; fi
 """
 
 
@@ -51,19 +55,60 @@ class AutoHop(unittest.TestCase):
         return out.getvalue(), self.log.read_text().splitlines()
 
     def test_starts_successor_in_background_then_stops_itself(self):
+        self.agents([{"id": "abcdef12", "kind": "background", "sessionId": self.match["session_id"],
+                      "name": self.match["title"], "status": "idle"}])
         out, calls = self.run_hop(handoff=None)
-        self.assertEqual(len(calls), 2, calls)
-        self.assertTrue(calls[0].startswith("--bg -n SET-7/2.004: Saves --permission-mode auto Read the previous"))
-        self.assertIn("/x/abcdef12.jsonl", calls[0])
-        self.assertEqual(calls[1], "stop abcdef12")
+        self.assertTrue(calls[0].startswith("--bg -n SET-7/2.004: Saves --permission-mode auto ──── hop:"))
+        self.assertIn("Read the previous session transcript at /x/abcdef12.jsonl", calls[0])
+        self.assertEqual(calls[-1], "stop abcdef12")
         self.assertIn("beef1234", out)
 
+    def agents(self, rows):
+        p = pathlib.Path(self.tmp.name) / "agents.json"
+        p.write_text(json.dumps(rows))
+        os.environ["FAKE_AGENTS"] = str(p)
+
+    def test_background_session_ends_with_claude_stop(self):
+        self.agents([{"id": "abcdef12", "kind": "background", "sessionId": self.match["session_id"],
+                      "name": self.match["title"], "status": "idle"}])
+        out, calls = self.run_hop()
+        self.assertEqual(calls[-1], "stop abcdef12")
+
+    def test_interactive_session_ends_with_sigterm(self):
+        proc = subprocess.Popen(["sleep", "30"])
+        self.agents([{"kind": "interactive", "sessionId": self.match["session_id"], "pid": proc.pid,
+                      "name": self.match["title"], "status": "idle"}])
+        out, calls = self.run_hop()
+        self.assertEqual(proc.wait(timeout=5), -signal.SIGTERM)
+        self.assertNotIn("stop abcdef12", calls)
+        self.assertIn("csm watch SET-7", out)
+
+    def test_hop_prompt_starts_with_a_visible_hop_line(self):
+        _, calls = self.run_hop()
+        self.assertRegex(calls[0], r"--permission-mode auto ──── hop: SET-7/2\.003 → SET-7/2\.004 at \d\d:\d\d ────")
+
+    def test_run_starts_a_chain_and_watches_it(self):
+        watched = []
+        orig = ccs.cmd_watch
+        ccs.cmd_watch = lambda prefix, wait=180: watched.append(prefix)
+        try:
+            out = io.StringIO()
+            with redirect_stdout(out), redirect_stderr(out):
+                ccs.cmd_run(["SET-9/1.001: Long job", "Do the long job"])
+        finally:
+            ccs.cmd_watch = orig
+        calls = self.log.read_text().splitlines()
+        self.assertEqual(calls[0], "--bg -n SET-9/1.001: Long job --permission-mode auto Do the long job")
+        self.assertEqual(watched, ["SET-9/1"])
+
     def test_mode_is_passed_through(self):
+        self.agents([])
         _, calls = self.run_hop(mode="default")
         self.assertIn("--permission-mode default", calls[0])
 
     def test_hopping_another_session_does_not_stop_this_one(self):
         os.environ["CLAUDE_CODE_SESSION_ID"] = "99999999-0000-0000-0000-000000000000"
+        self.agents([])
         _, calls = self.run_hop()
         self.assertEqual(len(calls), 1, calls)
 

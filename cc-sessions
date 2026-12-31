@@ -23,6 +23,7 @@ Usage:
                                              this one (automatic hop; --mode sets its permission mode)
     cc-sessions watch TICKET[/N]             Follow a hop chain in this terminal (claude attach,
                                              re-attaches to each successor)
+    cc-sessions run "T/N.S: Title" [prompt]  Start a background session and watch its chain here
     cc-sessions completion zsh|bash          Print shell completion (csm new <TAB>)
     cc-sessions hop [TITLE|ID] [--handoff FILE] [--message TEXT] [--dry-run]
                                              Hop to next session version
@@ -35,7 +36,7 @@ Usage:
 Config: ~/.claude/csm.json (or $CSM_CONFIG). See `cc-sessions config`.
 """
 
-import json, sys, os, re, time, subprocess, pathlib, shlex, shutil, curses
+import json, sys, os, re, time, subprocess, pathlib, shlex, shutil, curses, signal
 import fcntl, struct, termios, threading
 from collections import defaultdict
 from datetime import datetime, timezone
@@ -2875,7 +2876,11 @@ def _hop_session(match, dry_run=False, handoff=None, message=None, background=Fa
                          transcript, handoff, message)
     if background:
         cwd = match.get('cwd') or os.getcwd()
-        r = subprocess.run(['claude', '--bg', '-n', new_title, '--permission-mode', mode, prompt],
+        old_key = _strip_wrapping_quotes(title).split(':')[0].strip()
+        new_key = new_title.split(':')[0].strip()
+        # The first line the new session shows: where the hop happened.
+        line = f"──── hop: {old_key} → {new_key} at {datetime.now().strftime('%H:%M')} ────\n"
+        r = subprocess.run(['claude', '--bg', '-n', new_title, '--permission-mode', mode, line + prompt],
                            cwd=cwd, capture_output=True, text=True)
         if r.returncode != 0:
             print(f"csm: could not start {new_title}: {(r.stderr or r.stdout).strip()}", file=sys.stderr)
@@ -2883,9 +2888,7 @@ def _hop_session(match, dry_run=False, handoff=None, message=None, background=Fa
         print(r.stdout.strip().splitlines()[0] if r.stdout.strip() else f"started {new_title}")
         me = os.environ.get('CLAUDE_CODE_SESSION_ID') or ''
         if me and me == match.get('session_id'):
-            print(f"stopping this session ({me[:8]}); `csm watch` follows the chain")
-            sys.stdout.flush()
-            subprocess.run(['claude', 'stop', me[:8]])
+            _end_session(me, (_parse_title(new_title) or {}).get('ticket') or new_key)
         return
     if dry_run:
         clean = _strip_wrapping_quotes(title)
@@ -2901,6 +2904,40 @@ def _hop_session(match, dry_run=False, handoff=None, message=None, background=Fa
             print('# copied to clipboard', file=sys.stderr)
     else:
         os.execvp('claude', ['claude', '-n', new_title, prompt])
+
+
+def _end_session(session_id, ticket):
+    """End a running session: a background one with `claude stop`, an interactive one (a
+    terminal tab) with SIGTERM to its claude process; both run the SessionEnd hooks."""
+    me = next((a for a in _agents() if a.get('sessionId') == session_id), None)
+    if me and me.get('kind') == 'background' and me.get('id'):
+        print(f"stopping this session ({me['id']}); `csm watch {ticket}` follows the chain")
+        sys.stdout.flush()
+        subprocess.run(['claude', 'stop', me['id']])
+    elif me and me.get('pid'):
+        print(f"ending this session (pid {me['pid']}); it continues in the background. "
+              f"In this tab: csm watch {ticket}")
+        sys.stdout.flush()
+        os.kill(int(me['pid']), signal.SIGTERM)
+    else:
+        print(f"could not find this session in `claude agents`; type /exit, then: csm watch {ticket}")
+
+
+def cmd_run(args):
+    """csm run "TICKET/N.S: Title" ["first prompt"]: start a background session and follow its
+    hop chain in this terminal (csm watch TICKET/N)."""
+    if not args:
+        print('Usage: csm run "TICKET/N.S: Title" ["first prompt"]', file=sys.stderr)
+        sys.exit(1)
+    title = args[0]
+    cmd = ['claude', '--bg', '-n', title, '--permission-mode', 'auto'] + ([args[1]] if len(args) > 1 else [])
+    r = subprocess.run(cmd, capture_output=True, text=True)
+    if r.returncode != 0:
+        print(f"csm: could not start {title}: {(r.stderr or r.stdout).strip()}", file=sys.stderr)
+        sys.exit(1)
+    g = _parse_title(title) or {}
+    prefix = f"{g['ticket']}/{g['phase']}" if g.get('ticket') and g.get('phase') else title.split(':')[0]
+    cmd_watch(prefix)
 
 
 def _agents():
@@ -2958,7 +2995,7 @@ def cmd_watch(prefix, wait=180):
 # ── Shell completion ────────────────────────────────────────────────
 
 CACHE_TTL = 600  # seconds before completion triggers a background refresh
-_SUBCOMMANDS = ['new', 'hop', 'watch', 'worktree', 'worktrees', 'tasks', 'connections', 'status', 'note', 'del', 'config', 'completion']
+_SUBCOMMANDS = ['new', 'hop', 'run', 'watch', 'worktree', 'worktrees', 'tasks', 'connections', 'status', 'note', 'del', 'config', 'completion']
 
 
 def _cache_age(conn):
@@ -3146,6 +3183,8 @@ def main():
                 rest.append(a)
         cmd_hop(' '.join(rest) if rest else None, dry_run=dry, handoff=handoff, message=message,
                 background=bg, mode=mode)
+    elif cmd == 'run':
+        cmd_run(args[1:])
     elif cmd == 'watch':
         if len(args) < 2:
             print("Usage: csm watch TICKET[/N]", file=sys.stderr)

@@ -39,31 +39,50 @@ For hooks, clipboard copy, and customizing the naming convention, see
 csm
 ```
 
-Full-screen curses UI. Sessions grouped by task, sorted by recency. Right-side columns (timestamp, context bar, session ID) fixed at terminal edge. Responsive on resize.
+Full-screen curses UI. Sessions grouped by task, sorted by recency. Each ticket
+group is one row showing its newest session (title, time, context, count);
+open it to see and pick any of its sessions. Right-side columns (timestamp,
+context bar, session ID) fixed at terminal edge. Responsive on resize.
+
+It opens in a fraction of a second: a session cache
+(`~/.claude/csm-cache/sessions.json`) remembers every transcript, so only new
+or changed files are read, and only their new bytes. A transcript the cache
+has not seen yet is listed from its first and last 64 KB (like `claude -r`);
+its message count and peak context fill in a few seconds later. An open picker
+checks for changes once a second and redraws only when something changed. A
+transcript it cannot read is named in the footer, never left out silently.
 
 ### Keyboard shortcuts
 
+Typing searches at once. Commands are Alt + the first letter of the word, so
+every plain letter stays free for search.
+
 | Key | Action |
 |-----|--------|
-| Enter | Resume selected session |
-| `/` or Ctrl+F | Search: type to filter, Enter resumes, Esc clears |
-| `h` | Hop: continue the selected session in a new one (asks for an optional message) |
-| `n` | New session from a tracker task (search + details) |
-| `r` | Rename selected session |
-| `o` | Add note to selected task |
-| `s` | Cycle task status (open/wip/done/blocked) |
-| `d` | Trash selected session (asks to confirm) |
-| `p` | Toggle detail panel |
-| `?` | Show all keys |
-| Up/Down or `j`/`k` | Navigate sessions |
+| type | Search: letters and digits filter at once (groups with matches open); Backspace edits |
+| Esc | Clear the search; on an empty search, quit |
+| Enter | Resume the selected session (a closed group: its newest session) |
+| Right / Left | Open / close the selected group (Left on a session closes its group) |
+| Shift+Right / Shift+Left | Open / close all groups |
+| Up/Down, PgUp/PgDn, Home/End | Move |
+| Ctrl+U / Ctrl+D | Page up / down (in the Obsidian terminal plugin PgUp/PgDn/Home/End scroll the terminal instead) |
 | Tab | Toggle scope: Current directory / All |
 | Shift+Tab | Cycle view: Grouped-Date, Grouped-A-Z, Flat-Date, Flat-A-Z |
-| `q` or Esc | Quit |
+| Alt+H | Hop: continue the selected session in a new one (asks for an optional note) |
+| Alt+N | New session from a tracker task (search + details) |
+| Alt+R | Rename selected session |
+| Alt+M | Memo: add a note to the selected task |
+| Alt+S | Cycle task status (open/wip/done/blocked) |
+| Alt+D | Trash selected session (asks to confirm) |
+| Alt+P | Toggle detail panel |
+| Alt+U | Update the list now (it also follows changes by itself) |
+| Alt+K | Show all keys |
+| Ctrl+C | Quit |
 
-Search is a mode, so outside it every command is one letter. While searching,
-letters are text; use the Ctrl keys instead, which work in both modes: Ctrl+G
-hop, Ctrl+T new, Ctrl+E rename, Ctrl+O note, Ctrl+S status, Ctrl+X trash,
-Ctrl+D panel, Ctrl+R refresh now (the picker also auto-refreshes).
+Open groups are remembered between runs (`~/.claude/csm-cache/picker.json`).
+Left free on purpose, because terminals and the desktop use them: Ctrl+C/Z/S/Q/\,
+Ctrl+H/I/J/M/[ (the same codes as Backspace, Tab, Enter, Esc), Alt+digits,
+Alt+arrows, F1, F10, F11.
 
 ### Start a new session
 
@@ -92,7 +111,7 @@ If the lookup fails (no connection, bad token, not found) it says why and
 starts nothing. See [Task trackers](#task-trackers).
 
 **Don't know the ticket number?** Run `csm new` with nothing after it (or press
-`n` in the picker). It opens a search over the current folder's project: a
+Alt+N in the picker). It opens a search over the current folder's project: a
 task list with a detail pane (status, assignee, link, description). Type to
 filter; the tracker is searched live after a short pause. Enter starts the
 session (if the ticket already has sessions, it picks the next number). Tab
@@ -211,7 +230,7 @@ The `/hop` skill does three things in the current session before hopping:
 whether to hop when context reaches 88%, and lets you type a note for the next
 session. Setup: [INSTALLATION.md](INSTALLATION.md#9-ask-to-hop-when-context-fills-up-optional).
 
-In the picker, **`h`** (or Ctrl+G) hops the selected session: it asks for an optional
+In the picker, **Alt+H** hops the selected session: it asks for an optional
 message, then starts the next session in that session's folder. It can't write
 a handoff or update docs (only the old session itself can, via `/hop`), so use
 it for sessions that are already closed.
@@ -346,13 +365,13 @@ examples in **[INSTALLATION.md](INSTALLATION.md#6-customize-the-naming-conventio
 
 ## Detail panel
 
-The bottom panel (toggle with Ctrl+D) shows for the selected session:
+The bottom panel (toggle with Alt+P) shows for the selected session:
 
 - Title with status indicator
-- Working directory and git branch
-- Message count, context usage %, timestamps
+- Working directory and git branch (where the session ended up, like `claude -r`)
+- Message count, peak context usage %, timestamps (last = last message)
 - Task notes (if any)
-- Last user message from the conversation
+- Last user message from the conversation (from the session cache, no file read)
 
 ## Architecture
 
@@ -372,6 +391,8 @@ The bottom panel (toggle with Ctrl+D) shows for the selected session:
 ~/.claude/task-notes/*.md        → per-task notes with status frontmatter
 ~/.claude/task-index.jsonl       → hook event log
 ~/.claude/trash/*.jsonl          → trashed session transcripts
+~/.claude/csm-cache/sessions.json → session cache (safe to delete; rebuilt on the next run)
+~/.claude/csm-cache/picker.json  → which groups are open in the picker
 ~/.claude/skills/hop/SKILL.md    → /hop skill for Claude Code
 ~/.claude/csm/pipelines/<repo>/<TICKET>/ → pipeline state, stage reports and prompts
 ```

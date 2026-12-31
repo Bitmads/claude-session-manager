@@ -46,7 +46,7 @@ Usage:
 Config: ~/.claude/csm.json (or $CSM_CONFIG). See `cc-sessions config`.
 """
 
-import json, sys, os, re, time, subprocess, pathlib, shlex, shutil, curses, signal
+import json, sys, os, re, time, subprocess, pathlib, shlex, shutil, curses, signal, hashlib
 import fcntl, struct, termios, threading
 from collections import defaultdict
 from datetime import datetime, timezone
@@ -254,115 +254,328 @@ def extract_task_key(title):
 
 # ── Transcript scanning ──────────────────────────────────────────────
 
-def scan_transcripts():
-    sessions = []
-    if not PROJECTS_DIR.exists():
-        return sessions
-    for proj_dir in PROJECTS_DIR.iterdir():
-        if not proj_dir.is_dir():
-            continue
-        for jsonl_file in proj_dir.glob("*.jsonl"):
-            s = _parse_transcript(jsonl_file, proj_dir.name)
-            if s:
-                sessions.append(s)
-    return sessions
+#
+# Transcripts are big (hundreds of MB, single lines over 15 MB), so nothing
+# reads a whole file twice. Every file gets one entry in the session cache
+# (~/.claude/csm-cache/sessions.json): its size, mtime, inode, the byte offset
+# parsed so far and the running totals (_new_totals). An unchanged file is
+# never opened again; a grown file is parsed from the saved offset only. The
+# full parse and the incremental parse both fold records through _feed, so
+# they give the same result. A file that shrank, changed inode or whose bytes
+# before the offset changed (Claude Code can rewrite transcripts) is parsed
+# again from the start.
+#
+# A file the cache has not seen yet first gets a quick read of its first and
+# last 64 KB (_parse_lite, the way `claude -r` lists sessions): title, times,
+# folder, branch, current context and last prompt. Its message count and peak
+# context arrive when the picker's background pass parses it in full.
+
+SESSION_CACHE_FILE = CLAUDE_DIR / "csm-cache" / "sessions.json"
+_SESSION_CACHE_VERSION = 1
+_LITE_BUF = 65536           # head and tail read size, as in the Agent SDK's session list
+_LITE_MAX_TAIL = 4 << 20    # grow the tail up to this until it holds a message
+_CHECK_LEN = 4096           # bytes compared before the offset to spot a rewrite
+_TAG_TEXT_RE = re.compile(r'<[^>]+>[^<]*')
+_HEAD_TS_RE = re.compile(rb'"timestamp"\s*:\s*"([^"]+)"')
 
 
-def _transcript_signature():
-    """Cheap stat-only fingerprint of all transcripts. Changes on any
-    create/delete (count) or append/rename (mtime). No file parsing."""
-    count = 0
-    newest = 0
-    if PROJECTS_DIR.exists():
-        for proj_dir in PROJECTS_DIR.iterdir():
-            if not proj_dir.is_dir():
-                continue
-            for f in proj_dir.glob("*.jsonl"):
-                try:
-                    count += 1
-                    m = f.stat().st_mtime_ns
-                    if m > newest:
-                        newest = m
-                except OSError:
-                    pass
-    return (count, newest)
+def _new_totals():
+    return {'custom_title': None, 'ai_title': None, 'session_id': None,
+            'first_user_msg': None, 'last_user_msg': None, 'last_prompt': None,
+            'first_ts': None, 'last_ts': None, 'last_any_ts': None,
+            'cwd': None, 'branch': None, 'msg_count': 0, 'peak_ctx': 0, 'ctx': 0,
+            'records': 0}
 
 
-def _parse_transcript(path, proj_name):
-    custom_title = ai_title = first_user_msg = None
-    session_id = None
-    first_ts = last_ts = None
-    branch = cwd = None
-    msg_count = 0
-    last_ctx_tokens = 0
-
-    try:
-        with open(path) as f:
-            for line in f:
-                try:
-                    d = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-                t = d.get('type')
-                if t == 'custom-title' and d.get('customTitle'):
-                    custom_title = d['customTitle']
-                    session_id = d.get('sessionId')
-                elif t == 'ai-title' and d.get('aiTitle'):
-                    ai_title = d['aiTitle']
-                    if not session_id:
-                        session_id = d.get('sessionId')
-                ts = d.get('timestamp')
-                if ts:
-                    if first_ts is None:
-                        first_ts = ts
-                    last_ts = ts
-                if not branch and d.get('gitBranch'):
-                    branch = d['gitBranch']
-                if not cwd and d.get('cwd'):
-                    cwd = d['cwd']
-                if t == 'user':
-                    msg_count += 1
-                    if not first_user_msg:
-                        msg = d.get('message', {})
-                        content = msg.get('content', '') if isinstance(msg, dict) else str(msg)
-                        if isinstance(content, str):
-                            clean = re.sub(r'<[^>]+>[^<]*', '', content).strip()
-                            if len(clean) > 3:
-                                first_user_msg = clean[:300].replace('\n', ' ')
-                elif t == 'assistant':
-                    msg_count += 1
-                    usage = d.get('message', {}).get('usage', {})
-                    if usage:
-                        ctx = (usage.get('input_tokens', 0)
-                               + usage.get('cache_creation_input_tokens', 0)
-                               + usage.get('cache_read_input_tokens', 0))
-                        if ctx > last_ctx_tokens:
-                            last_ctx_tokens = ctx
-    except Exception:
+def _clean_user_text(message):
+    content = message.get('content', '') if isinstance(message, dict) else str(message)
+    if not isinstance(content, str):
         return None
+    clean = _TAG_TEXT_RE.sub('', content).strip()
+    return clean if len(clean) > 3 else None
 
-    if not session_id:
-        session_id = path.stem
 
-    title = custom_title or ai_title or first_user_msg
-    renamed = custom_title is not None
-    auto_named = ai_title is not None
+def _feed(tot, d):
+    """Fold one transcript record into the running totals."""
+    if not isinstance(d, dict):
+        return
+    tot['records'] += 1
+    t = d.get('type')
+    if t == 'custom-title' and d.get('customTitle'):
+        tot['custom_title'] = d['customTitle']
+        tot['session_id'] = d.get('sessionId')
+    elif t == 'ai-title' and d.get('aiTitle'):
+        tot['ai_title'] = d['aiTitle']
+        if not tot['session_id']:
+            tot['session_id'] = d.get('sessionId')
+    elif t == 'last-prompt' and isinstance(d.get('lastPrompt'), str):
+        tot['last_prompt'] = d['lastPrompt']  # Claude Code's own copy, kept near the end
+    ts = d.get('timestamp')
+    if ts:
+        if tot['first_ts'] is None:
+            tot['first_ts'] = ts
+        tot['last_any_ts'] = ts
+    # folder and branch: where the session ended up (latest value), like `claude -r`
+    if d.get('gitBranch'):
+        tot['branch'] = d['gitBranch']
+    if d.get('cwd'):
+        tot['cwd'] = d['cwd']
+    if t == 'user':
+        tot['msg_count'] += 1
+        if ts:
+            tot['last_ts'] = ts
+        clean = _clean_user_text(d.get('message', {}))
+        if clean:
+            if not tot['first_user_msg']:
+                tot['first_user_msg'] = clean[:300].replace('\n', ' ')
+            tot['last_user_msg'] = clean.replace('\n', ' ')[:200]
+    elif t == 'assistant':
+        tot['msg_count'] += 1
+        if ts:
+            tot['last_ts'] = ts
+        msg = d.get('message')
+        usage = msg.get('usage') if isinstance(msg, dict) else None
+        if isinstance(usage, dict) and usage:
+            ctx = (usage.get('input_tokens', 0)
+                   + usage.get('cache_creation_input_tokens', 0)
+                   + usage.get('cache_read_input_tokens', 0))
+            tot['ctx'] = ctx
+            if ctx > tot['peak_ctx']:
+                tot['peak_ctx'] = ctx
 
+
+def _feed_lines(tot, chunk):
+    for line in chunk.split(b'\n'):
+        if line.strip():
+            try:
+                _feed(tot, json.loads(line))
+            except ValueError:
+                pass
+
+
+def _parse_from(path, tot, offset):
+    """Feed every complete line from offset on; return the offset after the
+    last complete line (a line still being written is left for next time)."""
+    with open(path, 'rb') as f:
+        f.seek(offset)
+        for line in f:
+            if not line.endswith(b'\n'):
+                break
+            offset += len(line)
+            if line.strip():
+                try:
+                    _feed(tot, json.loads(line))
+                except ValueError:
+                    pass
+    return offset
+
+
+def _parse_lite(path, size):
+    """Totals from the first and last 64 KB only (counts are partial)."""
+    tot = _new_totals()
+    with open(path, 'rb') as f:
+        head = f.read(_LITE_BUF)
+        cut = head.rfind(b'\n')
+        _feed_lines(tot, head[:cut] if cut >= 0 else b'')
+        if tot['first_ts'] is None:  # first lines can be far longer than 64 KB
+            m = _HEAD_TS_RE.search(head)
+            if m:
+                tot['first_ts'] = m.group(1).decode('utf-8', 'replace')
+        tail_len = _LITE_BUF
+        while True:
+            start = max(0, size - tail_len)
+            f.seek(start)
+            tail = f.read(size - start)
+            if start > 0:
+                nl = tail.find(b'\n')
+                tail = tail[nl + 1:] if nl >= 0 else b''
+            t = dict(tot, msg_count=0, last_user_msg=None)
+            _feed_lines(t, tail)
+            if t['msg_count'] or start == 0 or tail_len >= _LITE_MAX_TAIL:
+                break
+            tail_len *= 4
+    if not t['last_user_msg'] and t['last_prompt']:
+        clean = _clean_user_text({'content': t['last_prompt']})
+        t['last_user_msg'] = clean.replace('\n', ' ')[:200] if clean else None
+    t['msg_count'] = 0
+    return t
+
+
+def _window_sum(f, start, length):
+    f.seek(start)
+    return hashlib.sha1(f.read(length)).hexdigest()
+
+
+def _checks(path, offset):
+    with open(path, 'rb') as f:
+        n = min(_CHECK_LEN, offset)
+        return _window_sum(f, 0, n), _window_sum(f, offset - n, n)
+
+
+def _session_row(path, proj_name, tot, complete):
+    title = tot['custom_title'] or tot['ai_title'] or tot['first_user_msg']
     return {
-        'session_id': session_id,
+        'session_id': tot['session_id'] or path.stem,
         'title': title,
-        'renamed': renamed,
-        'auto_named': auto_named,
+        'renamed': tot['custom_title'] is not None,
+        'auto_named': tot['ai_title'] is not None,
         'task_key': extract_task_key(title),
         'project': proj_name,
-        'cwd': cwd,
-        'branch': branch,
-        'first_ts': first_ts,
-        'last_ts': last_ts,
-        'msg_count': msg_count,
-        'ctx_tokens': last_ctx_tokens,
+        'cwd': tot['cwd'],
+        'branch': tot['branch'],
+        'first_ts': tot['first_ts'],
+        'last_ts': tot['last_ts'] or tot['last_any_ts'],
+        # until the full pass: no message count, the current context as the bar
+        'msg_count': tot['msg_count'] if complete else None,
+        'ctx_tokens': tot['peak_ctx'] if complete else tot['ctx'],
+        'last_user_msg': tot['last_user_msg'],
+        'complete': complete,
         'transcript': str(path),
     }
+
+
+def _parse_full(path, proj_name):
+    """Whole-file parse of one transcript (the reference the cache must match)."""
+    tot = _new_totals()
+    _parse_from(path, tot, 0)
+    return _session_row(pathlib.Path(path), proj_name, tot, True)
+
+
+class SessionCache:
+    """The session list, kept in step with the transcripts on disk."""
+
+    def __init__(self, path=None):
+        self.path = pathlib.Path(path or SESSION_CACHE_FILE)
+        self.entries = {}       # transcript path -> entry
+        self.errors = {}        # transcript path -> reason it could not be read
+        self.dirty = False
+        self.lock = threading.Lock()
+
+    @classmethod
+    def load(cls, path=None):
+        c = cls(path)
+        try:
+            data = json.loads(c.path.read_text())
+            if data.get('version') == _SESSION_CACHE_VERSION:
+                c.entries = data.get('files') or {}
+        except (OSError, ValueError, AttributeError):
+            pass
+        return c
+
+    def save(self):
+        if not self.dirty:
+            return
+        with self.lock:
+            data = json.dumps({'version': _SESSION_CACHE_VERSION, 'files': self.entries})
+            self.dirty = False
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self.path.with_name(f"{self.path.name}.{os.getpid()}.tmp")
+            tmp.write_text(data)
+            os.replace(tmp, self.path)
+        except OSError:
+            self.dirty = True
+
+    @staticmethod
+    def _files():
+        if not PROJECTS_DIR.exists():
+            return
+        for proj_dir in PROJECTS_DIR.iterdir():
+            if proj_dir.is_dir():
+                for f in proj_dir.glob("*.jsonl"):
+                    yield f, proj_dir.name
+
+    def _update(self, path, proj, st, full):
+        """Bring one entry up to date. Returns True when it changed."""
+        key = str(path)
+        e = self.entries.get(key)
+        if (e and e.get('size') == st.st_size and e.get('mtime_ns') == st.st_mtime_ns
+                and e.get('ino') == st.st_ino and (e.get('complete') or not full)):
+            return False
+        if e and e.get('complete') and e.get('ino') == st.st_ino and st.st_size >= e.get('offset', 0):
+            off = e['offset']
+            if (e.get('head'), e.get('check')) == _checks(path, off):
+                tot = dict(e['totals'])
+                off = _parse_from(path, tot, off)
+                self._store(key, proj, st, tot, off, True)
+                return True
+        if full or st.st_size <= 2 * _LITE_BUF:
+            tot = _new_totals()
+            off = _parse_from(path, tot, 0)
+            self._store(key, proj, st, tot, off, True)
+        else:
+            self._store(key, proj, st, _parse_lite(path, st.st_size), 0, False)
+        return True
+
+    def _store(self, key, proj, st, tot, offset, complete):
+        head, check = _checks(key, offset) if complete else ('', '')
+        if complete and tot['records'] == 0 and st.st_size > 0:
+            self.errors[key] = 'no readable record'
+        else:
+            self.errors.pop(key, None)
+        with self.lock:
+            self.entries[key] = {'proj': proj, 'size': st.st_size, 'mtime_ns': st.st_mtime_ns,
+                                 'ino': st.st_ino, 'offset': offset, 'head': head,
+                                 'check': check, 'complete': complete, 'totals': tot}
+            self.dirty = True
+
+    def refresh(self):
+        """Stat every transcript; parse what changed. Returns True if anything did."""
+        changed = False
+        seen = set()
+        for path, proj in self._files():
+            key = str(path)
+            seen.add(key)
+            try:
+                st = path.stat()
+                if self._update(path, proj, st, False):
+                    changed = True
+            except OSError as e:
+                self.errors[key] = str(e)
+            except Exception as e:  # a malformed cache entry: parse the file again
+                with self.lock:
+                    self.entries.pop(key, None)
+                try:
+                    self._update(path, proj, path.stat(), False)
+                    changed = True
+                except Exception as e2:
+                    self.errors[key] = f"{type(e2).__name__}: {e2} (after {type(e).__name__})"
+        for key in [k for k in self.entries if k not in seen]:
+            with self.lock:
+                del self.entries[key]
+                self.dirty = True
+            self.errors.pop(key, None)
+            changed = True
+        return changed
+
+    def pending(self):
+        return [k for k, e in self.entries.items() if not e.get('complete')]
+
+    def complete_one(self, key):
+        """Full parse of one quick-read entry (the background pass)."""
+        e = self.entries.get(key)
+        if not e or e.get('complete'):
+            return False
+        path = pathlib.Path(key)
+        try:
+            return self._update(path, e['proj'], path.stat(), True)
+        except Exception as ex:
+            self.errors[key] = f"{type(ex).__name__}: {ex}"
+            return False
+
+    def sessions(self):
+        with self.lock:
+            items = list(self.entries.items())
+        return [_session_row(pathlib.Path(k), e['proj'], e['totals'], e['complete'])
+                for k, e in items if k not in self.errors]
+
+
+def scan_transcripts():
+    """Session list for the commands: cache plus quick reads of new files."""
+    cache = SessionCache.load()
+    cache.refresh()
+    cache.save()
+    return cache.sessions()
 
 
 # ── Grouping ─────────────────────────────────────────────────────────
@@ -497,7 +710,7 @@ def _filter_scope(sessions, scope):
     if scope == 'all':
         return sessions
     cwd = os.getcwd()
-    return [s for s in sessions if s.get('cwd', '').startswith(cwd)]
+    return [s for s in sessions if (s.get('cwd') or '').startswith(cwd)]
 
 
 VIEWS = [
@@ -508,18 +721,29 @@ VIEWS = [
 ]
 
 
-def _build_rows(sessions, scope, view_idx):
+def _header_row(text):
+    return {'key': None, 'sid': '__header__', 'is_header': True, 'name_str': text,
+            'ts': '', 'bar': '', 'bar_tokens': 0, 'sid8': '', 'task_key': None,
+            'group': None, 'parent': None}
+
+
+def _session_text(s):
+    """What type-to-search matches a session on."""
+    return f"{s.get('title') or ''} {proj_label(s.get('project', ''))}"
+
+
+def _build_rows(sessions, scope, view_idx, expanded=(), query=''):
+    """Rows for the picker. Grouped views show one row per ticket group (its
+    newest session); a group in `expanded` lists all its sessions under it.
+    With a query only matching sessions stay, and their groups open."""
     filtered = _filter_scope(sessions, scope)
+    if query:
+        filtered = [s for s in filtered if _fuzzy_match(query, _session_text(s))]
     group_mode, sort_mode, _ = VIEWS[view_idx]
     rows = []
 
     if not filtered:
-        rows.append({
-            'sid': '__header__', 'is_header': True,
-            'name_str': f"  {C_DIM}No sessions in this scope{C_RESET}",
-            'ts': '', 'bar': '', 'bar_tokens': 0, 'sid8': '',
-            'task_key': None,
-        })
+        rows.append(_header_row(f"  {C_DIM}{'No match' if query else 'No sessions in this scope'}{C_RESET}"))
         return rows
 
     if group_mode == 'none':
@@ -544,6 +768,7 @@ def _build_rows(sessions, scope, view_idx):
                 label = f"{C_DIM}{title}{C_RESET}"
 
             rows.append({
+                'key': 's:' + s['session_id'], 'group': None, 'parent': None,
                 'sid': s['session_id'], 'is_header': False,
                 'name_str': f"  {icon} {label}  {C_DIM}{proj}{C_RESET}",
                 'ts': fmt_ts(s.get('last_ts')),
@@ -567,18 +792,13 @@ def _build_rows(sessions, scope, view_idx):
             by_project.setdefault(proj, []).append((task_key, slist))
 
         for proj, proj_groups in by_project.items():
-            rows.append({
-                'sid': '__header__', 'is_header': True,
-                'name_str': f"  {C_BYELLOW}━━ {proj} ━━{C_RESET}",
-                'ts': '', 'bar': '', 'bar_tokens': 0, 'sid8': '',
-                'task_key': None,
-            })
+            if not query:
+                rows.append(_header_row(f"  {C_BYELLOW}━━ {proj} ━━{C_RESET}"))
 
             for task_key, slist in proj_groups:
                 n = len(slist)
-                max_ctx = max((s.get('ctx_tokens', 0) for s in slist), default=0)
-                has_renamed = any(s.get('renamed') for s in slist)
-                icon = '★' if has_renamed else '○'
+                newest = slist[0]
+                ctx0 = newest.get('ctx_tokens') or 0
 
                 status = _get_task_status(task_key)
                 si_icon = STATUS_ICONS.get(status, '○')
@@ -588,28 +808,23 @@ def _build_rows(sessions, scope, view_idx):
                 else:
                     status_str = f"{C_DIM}{si_icon}{C_RESET}"
 
-                if n == 1:
-                    s = slist[0]
-                    rows.append({
-                        'sid': s['session_id'], 'is_header': False,
-                        'name_str': f"  {status_str} {C_BCYAN}{task_key}{C_RESET}",
-                        'ts': fmt_ts(s.get('last_ts')),
-                        'bar': ctx_bar(max_ctx) if max_ctx else '',
-                        'bar_tokens': max_ctx,
-                        'sid8': s['session_id'][:8],
-                        'task_key': task_key,
-                    })
-                else:
-                    rows.append({
-                        'sid': '__header__', 'is_header': True,
-                        'name_str': f"  {status_str} {C_BCYAN}{task_key}{C_RESET}",
-                        'ts': fmt_ts(slist[0].get('last_ts')),
-                        'bar': ctx_bar(max_ctx) if max_ctx else '',
-                        'bar_tokens': max_ctx,
-                        'sid8': '',
-                        'task_key': task_key,
-                    })
-
+                is_open = n > 1 and (bool(query) or task_key in expanded)
+                arrow = ' ' if n == 1 else ('▾' if is_open else '▸')
+                count = f"  {C_DIM}({n}){C_RESET}" if n > 1 else ''
+                # the group's row is its newest session: Enter resumes that one
+                rows.append({
+                    'key': ('g:' + task_key) if n > 1 else 's:' + newest['session_id'],
+                    'group': task_key if n > 1 else None, 'parent': None,
+                    'expanded': is_open,
+                    'sid': newest['session_id'], 'is_header': False,
+                    'name_str': f"  {status_str} {arrow} {C_BCYAN}{newest.get('title') or task_key}{C_RESET}{count}",
+                    'ts': fmt_ts(newest.get('last_ts')),
+                    'bar': ctx_bar(ctx0) if ctx0 else '',
+                    'bar_tokens': ctx0,
+                    'sid8': newest['session_id'][:8],
+                    'task_key': task_key,
+                })
+                if is_open:
                     for si, s in enumerate(slist):
                         is_last = (si == n - 1)
                         conn = T_LAST if is_last else T_BRANCH
@@ -625,10 +840,11 @@ def _build_rows(sessions, scope, view_idx):
                             tag = f"{C_DIM}·{C_RESET}"
                             label = f"{C_DIM}{title}{C_RESET}"
 
-                        ctx = s.get('ctx_tokens', 0)
+                        ctx = s.get('ctx_tokens') or 0
                         rows.append({
+                            'key': 's:' + s['session_id'], 'group': None, 'parent': task_key,
                             'sid': s['session_id'], 'is_header': False,
-                            'name_str': f"  {C_DIM}{conn}{C_RESET} {tag} {label}",
+                            'name_str': f"      {C_DIM}{conn}{C_RESET} {tag} {label}",
                             'ts': fmt_ts(s.get('last_ts')),
                             'bar': ctx_bar(ctx) if ctx else '',
                             'bar_tokens': ctx,
@@ -820,29 +1036,6 @@ def _draw_row(win, y, tw, row, selected=False):
             pass
 
 
-def _get_last_user_msg(transcript_path, max_chars=200):
-    if not transcript_path or not os.path.exists(transcript_path):
-        return None
-    last_msg = None
-    try:
-        with open(transcript_path) as f:
-            for line in f:
-                try:
-                    d = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-                if d.get('type') == 'user':
-                    msg = d.get('message', {})
-                    content = msg.get('content', '') if isinstance(msg, dict) else str(msg)
-                    if isinstance(content, str):
-                        clean = re.sub(r'<[^>]+>[^<]*', '', content).strip()
-                        if len(clean) > 3:
-                            last_msg = clean.replace('\n', ' ')[:max_chars]
-    except Exception:
-        pass
-    return last_msg
-
-
 def _get_task_note(task_key):
     """Note body with any YAML frontmatter (status, etc.) stripped."""
     if not task_key:
@@ -969,10 +1162,12 @@ def _draw_detail_panel(win, top_y, max_x, panel_h, session, sessions):
         y += 1
 
     if y < end_y - 1:
-        ctx = session.get('ctx_tokens', 0)
-        msgs = session.get('msg_count', 0)
+        ctx = session.get('ctx_tokens') or 0
+        msgs = session.get('msg_count')
         info = []
-        if msgs:
+        if msgs is None:
+            info.append("counting msgs…")
+        elif msgs:
             info.append(f"{msgs} msgs")
         if ctx:
             pct = min(ctx / 1_000_000 * 100, 100)
@@ -1005,7 +1200,7 @@ def _draw_detail_panel(win, top_y, max_x, panel_h, session, sessions):
                     pass
                 y += 1
 
-    last_msg = _get_last_user_msg(session.get('transcript'))
+    last_msg = session.get('last_user_msg')  # from the session cache, never a file read
     if last_msg and y < end_y - 1:
         if not note:
             y += 1
@@ -1163,12 +1358,14 @@ def _init_curses(stdscr):
     curses.init_pair(_CP_YELLOW, curses.COLOR_YELLOW, -1)
     curses.init_pair(_CP_WHITE, curses.COLOR_WHITE, -1)
     curses.init_pair(_CP_RED, curses.COLOR_RED, -1)
-    curses.init_pair(_CP_SEL, curses.COLOR_WHITE, 236)
-    curses.init_pair(_CP_PANEL, 252, 235)
+    # grays from the 256-color palette; terminals with 8 colors get the nearest basic ones
+    c256 = lambda n, basic: n if curses.COLORS > n else basic
+    curses.init_pair(_CP_SEL, curses.COLOR_WHITE, c256(236, curses.COLOR_BLUE))
+    curses.init_pair(_CP_PANEL, c256(252, curses.COLOR_WHITE), c256(235, curses.COLOR_BLACK))
     curses.init_pair(_CP_PANEL + 1, curses.COLOR_GREEN, -1)  # border on default bg
-    curses.init_pair(_CP_BAR, 252, 236)
+    curses.init_pair(_CP_BAR, c256(252, curses.COLOR_WHITE), c256(236, curses.COLOR_BLACK))
     curses.init_pair(_CP_BAR_ACC, curses.COLOR_CYAN, -1)  # used with A_REVERSE
-    curses.init_pair(_CP_PANEL_CYAN, curses.COLOR_CYAN, 235)
+    curses.init_pair(_CP_PANEL_CYAN, curses.COLOR_CYAN, c256(235, curses.COLOR_BLACK))
 
 
 def _flash(stdscr, max_y, max_x, message):
@@ -1184,53 +1381,101 @@ def _flash(stdscr, max_y, max_x, message):
     stdscr.timeout(250)
 
 
-# Picker keys. Search is a mode (entered with / or Ctrl+F), so outside it every
-# command is one mnemonic letter. The Ctrl keys work in both modes.
-_KEYS_ANY = {
+# Picker keys. Typing searches at once, so every plain letter and digit is
+# search text and each command is Alt + the first letter of its word.
+# Kept free on purpose (terminals and the OS use them): Ctrl+C/Z/S/Q/\ (signals,
+# flow control), Ctrl+H/I/J/M/[ (the same codes as Backspace, Tab, Enter, Esc),
+# Alt+digits, Alt+arrows, F1, F10, F11.
+ALT = 0x10000   # _getkey: Esc followed at once by a key = Alt + that key
+
+_KEYS = {
     curses.KEY_UP: 'up', 16: 'up', curses.KEY_DOWN: 'down', 14: 'down',
+    curses.KEY_PPAGE: 'pgup', curses.KEY_NPAGE: 'pgdn',
+    # Ctrl+U / Ctrl+D page too: the Obsidian terminal plugin keeps PgUp/PgDn/Home/End
+    # for its own scrollback (its default keymappings), so they never reach csm there
+    21: 'pgup', 4: 'pgdn',
+    curses.KEY_HOME: 'home', curses.KEY_END: 'end',
+    curses.KEY_RIGHT: 'expand', curses.KEY_LEFT: 'collapse',
+    curses.KEY_SRIGHT: 'expand_all', curses.KEY_SLEFT: 'collapse_all',
     curses.KEY_ENTER: 'open', 10: 'open', 13: 'open',
-    9: 'scope', curses.KEY_BTAB: 'view', 3: 'quit',
-    6: 'search', 7: 'hop', 20: 'new', 5: 'rename', 15: 'note', 19: 'status',
-    24: 'delete', 18: 'refresh', 4: 'panel',
-}
-_KEYS_NORMAL = {
-    '/': 'search', 'h': 'hop', 'n': 'new', 'r': 'rename', 'o': 'note',
-    's': 'status', 'd': 'delete', 'p': 'panel', 'j': 'down', 'k': 'up',
-    'q': 'quit', '?': 'help',
+    9: 'scope', curses.KEY_BTAB: 'view', 3: 'quit', 27: 'esc',
+    curses.KEY_BACKSPACE: 'backspace', 127: 'backspace', 8: 'backspace',
+    ALT | ord('h'): 'hop', ALT | ord('n'): 'new', ALT | ord('r'): 'rename',
+    ALT | ord('m'): 'note', ALT | ord('s'): 'status', ALT | ord('d'): 'delete',
+    ALT | ord('p'): 'panel', ALT | ord('u'): 'refresh', ALT | ord('k'): 'help',
 }
 _HELP = [
-    ('Enter', 'resume the selected session'),
-    ('/  or Ctrl+F', 'search (type to filter; Enter resumes; Esc clears)'),
-    ('h', 'hop: continue it in a new session (optional message)'),
-    ('n', 'new session from a tracker task'),
-    ('r', 'rename'),
-    ('o', 'add a note to the task'),
-    ('s', 'cycle task status'),
-    ('d', 'delete (asks first)'),
-    ('p', 'show/hide the detail panel'),
+    ('type', 'search (letters, digits; Backspace edits)'),
+    ('Esc', 'clear the search; on an empty search: quit'),
+    ('Enter', 'resume the selected session (a closed group: its newest)'),
+    ('→ / ←', 'open / close the selected group'),
+    ('Shift+→ / Shift+←', 'open / close all groups'),
+    ('↑ ↓ PgUp PgDn', 'move (Home / End: first / last)'),
+    ('Ctrl+U / Ctrl+D', 'page up / down (where PgUp/PgDn scroll the terminal)'),
     ('Tab / Shift+Tab', 'scope: this folder or all / change view'),
-    ('j k  or arrows', 'move'),
-    ('q  or Esc', 'quit'),
     ('', ''),
-    ('While searching', 'Ctrl+G hop, Ctrl+T new, Ctrl+E rename, Ctrl+O note,'),
-    ('', 'Ctrl+S status, Ctrl+X delete, Ctrl+D panel, Ctrl+R refresh'),
+    ('Alt+H', 'hop: continue it in a new session (optional note)'),
+    ('Alt+N', 'new session from a tracker task'),
+    ('Alt+R', 'rename'),
+    ('Alt+M', 'memo: add a note to the task'),
+    ('Alt+S', 'cycle task status'),
+    ('Alt+D', 'delete (asks first)'),
+    ('Alt+P', 'show/hide the detail panel'),
+    ('Alt+U', 'update the list now'),
+    ('Alt+K', 'show these keys'),
+    ('Ctrl+C', 'quit'),
 ]
 
 
-def _key_action(ch, searching):
-    """Map a key to a picker action name, or None. In search mode printable
-    keys are text ('type'), Esc clears the search, Backspace edits it."""
-    if ch in _KEYS_ANY:
-        return _KEYS_ANY[ch]
-    if searching:
-        if ch == 27:
-            return 'clear'
-        if ch in (curses.KEY_BACKSPACE, 127, 8):
-            return 'backspace'
-        return 'type' if 32 <= ch <= 126 else None
-    if ch == 27:
-        return 'quit'
-    return _KEYS_NORMAL.get(chr(ch)) if 32 <= ch <= 126 else None
+# Key sequences curses passes through raw when TERM does not describe the
+# terminal (seen in tmux and IDE terminals); unknown ones are dropped, never typed.
+_ESC_SEQ = {
+    '[A': curses.KEY_UP, '[B': curses.KEY_DOWN, '[C': curses.KEY_RIGHT, '[D': curses.KEY_LEFT,
+    'OA': curses.KEY_UP, 'OB': curses.KEY_DOWN, 'OC': curses.KEY_RIGHT, 'OD': curses.KEY_LEFT,
+    '[1;2C': curses.KEY_SRIGHT, '[1;2D': curses.KEY_SLEFT,
+    '[H': curses.KEY_HOME, 'OH': curses.KEY_HOME, '[1~': curses.KEY_HOME, '[7~': curses.KEY_HOME,
+    '[F': curses.KEY_END, 'OF': curses.KEY_END, '[4~': curses.KEY_END, '[8~': curses.KEY_END,
+    '[5~': curses.KEY_PPAGE, '[6~': curses.KEY_NPAGE, '[Z': curses.KEY_BTAB,
+}
+
+
+def _getkey(stdscr, wait_ms):
+    """getch with Alt: terminals send Alt+X as Esc then X, so after Esc read
+    the next key with a very short wait; a lone Esc stays Esc. Esc [ and Esc O
+    start a key sequence, read to its end."""
+    stdscr.timeout(wait_ms)
+    ch = stdscr.getch()
+    if ch != 27:
+        return ch
+    stdscr.timeout(30)
+    try:
+        nxt = stdscr.getch()
+        if nxt in (ord('['), ord('O')):
+            seq = chr(nxt)
+            while len(seq) < 16:
+                c = stdscr.getch()
+                if c == -1 or c > 255:
+                    break
+                seq += chr(c)
+                if 0x40 <= c <= 0x7e:
+                    break
+            return _ESC_SEQ.get(seq, -1)
+        if nxt != -1 and nxt != 27:
+            return ALT | nxt
+        return 27
+    finally:
+        stdscr.timeout(wait_ms)
+
+
+def _key_action(ch):
+    """Map a key to a picker action name: printable keys are search text
+    ('type'); Alt keys ignore Shift and Caps Lock."""
+    if ch in _KEYS:
+        return _KEYS[ch]
+    if ch & ALT:
+        c = ch & ~ALT
+        return _KEYS.get(ALT | ord(chr(c).lower())) if 32 < c < 127 else None
+    return 'type' if 32 <= ch <= 126 else None
 
 
 def _show_help(stdscr, max_y, max_x):
@@ -1238,15 +1483,13 @@ def _show_help(stdscr, max_y, max_x):
     try:
         stdscr.addstr(1, 2, 'csm keys', curses.color_pair(_CP_CYAN) | curses.A_BOLD)
         for i, (key, what) in enumerate(_HELP[:max_y - 5]):
-            stdscr.addstr(3 + i, 2, key[:18], curses.A_BOLD)
-            stdscr.addstr(3 + i, 22, what[:max(0, max_x - 24)])
+            stdscr.addstr(3 + i, 2, key[:20], curses.A_BOLD)
+            stdscr.addstr(3 + i, 24, what[:max(0, max_x - 26)])
         stdscr.addstr(min(max_y - 1, 4 + len(_HELP)), 2, 'any key to go back', curses.A_DIM)
     except curses.error:
         pass
     stdscr.refresh()
-    stdscr.timeout(-1)
-    stdscr.getch()
-    stdscr.timeout(250)
+    _getkey(stdscr, -1)
     stdscr.clear()
 
 
@@ -1263,18 +1506,46 @@ def _sync_size(stdscr):
     return stdscr.getmaxyx()
 
 
+PICKER_STATE_FILE = CLAUDE_DIR / "csm-cache" / "picker.json"
+
+
+def _load_open_groups():
+    try:
+        return set(json.loads(PICKER_STATE_FILE.read_text()).get('open_groups') or [])
+    except (OSError, ValueError, AttributeError):
+        return set()
+
+
+def _save_open_groups(groups):
+    try:
+        PICKER_STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
+        PICKER_STATE_FILE.write_text(json.dumps({'open_groups': sorted(groups)}))
+    except OSError:
+        pass
+
+
+def _all_groups(sessions, scope):
+    return {k for k, sl in group_sessions(_filter_scope(sessions, scope)) if len(sl) > 1}
+
+
 def _pick_loop(stdscr, state):
+    """The picker. It draws only when something changed (a key, the session
+    list, the size, the minute for "5m ago"), so an open picker sleeps."""
     _init_curses(stdscr)
 
     scope = 'cwd'
     view_idx = 0
     query = ''
-    searching = False
     cursor = 0
     scroll = 0
     prev_w = prev_h = -1
     show_panel = True
     PANEL_H = 10
+    expanded = state.setdefault('expanded', set())
+    built_for = None
+    rows, by_sid, total, n_match = [], {}, 0, 0
+    sel_key = None
+    dirty = True
 
     while True:
         sessions = state['sessions']
@@ -1288,36 +1559,36 @@ def _pick_loop(stdscr, state):
             except curses.error:
                 pass
             stdscr.refresh()
-            ch = stdscr.getch()
+            ch = _getkey(stdscr, 1000)
             if ch == 27 or ch == 3:
                 return None
             continue
 
-        all_rows = _build_rows(sessions, scope, view_idx)
-        total = sum(1 for r in all_rows if not r['is_header'])
-
-        if query:
-            rows = [r for r in all_rows if not r['is_header']
-                    and _fuzzy_match(query, ANSI_RE.sub('', r['name_str']))]
-        else:
-            rows = all_rows
+        want = (state['version'], scope, view_idx, query, frozenset(expanded), int(time.time() // 60))
+        if want != built_for:
+            built_for = want
+            rows = _build_rows(sessions, scope, view_idx, expanded, query)
+            by_sid = {s['session_id']: s for s in sessions}
+            scoped = _filter_scope(sessions, scope)
+            total = len(scoped)
+            n_match = sum(1 for s in scoped if _fuzzy_match(query, _session_text(s))) if query else total
+            dirty = True
 
         sel_indices = [i for i, r in enumerate(rows) if not r['is_header']]
         n_sel = len(sel_indices)
+        if sel_key:  # keep the selection on the same row when rows come and go
+            for i, ri in enumerate(sel_indices):
+                if rows[ri]['key'] == sel_key:
+                    cursor = i
+                    break
         if n_sel > 0:
             cursor = max(0, min(cursor, n_sel - 1))
         else:
             cursor = 0
         cursor_row = sel_indices[cursor] if n_sel > 0 else -1
-
-        cur_session = None
-        if cursor_row >= 0:
-            sid = rows[cursor_row]['sid']
-            if sid and sid != '__header__':
-                for s in sessions:
-                    if s['session_id'] == sid:
-                        cur_session = s
-                        break
+        cur_row = rows[cursor_row] if cursor_row >= 0 else None
+        sel_key = cur_row['key'] if cur_row else None
+        cur_session = by_sid.get(cur_row['sid']) if cur_row else None
 
         panel_h = PANEL_H if (show_panel and cur_session and max_y > 20) else 0
         list_start = 1
@@ -1332,88 +1603,105 @@ def _pick_loop(stdscr, state):
         if max_x != prev_w or max_y != prev_h:
             stdscr.clear()
             prev_w, prev_h = max_x, max_y
-        else:
+            dirty = True
+
+        if dirty:
+            dirty = False
             stdscr.erase()
+            _draw_tab_bar(stdscr, 0, max_x, scope, view_idx)
 
-        _draw_tab_bar(stdscr, 0, max_x, scope, view_idx)
+            for i in range(list_h):
+                ri = scroll + i
+                if ri >= len(rows):
+                    break
+                _draw_row(stdscr, list_start + i, max_x, rows[ri],
+                          selected=(ri == cursor_row))
 
-        for i in range(list_h):
-            ri = scroll + i
-            if ri >= len(rows):
-                break
-            _draw_row(stdscr, list_start + i, max_x, rows[ri],
-                      selected=(ri == cursor_row))
+            if panel_h > 0 and cur_session:
+                panel_top = list_start + list_h
+                _draw_detail_panel(stdscr, panel_top, max_x, panel_h, cur_session, sessions)
 
-        if panel_h > 0 and cur_session:
-            panel_top = list_start + list_h
-            _draw_detail_panel(stdscr, panel_top, max_x, panel_h, cur_session, sessions)
-
-        hints = ('  Enter: resume  Esc: clear  Ctrl keys still work' if searching else
-                 '  /: search  h: hop  n: new  r: rename  o: note  s: status  d: delete  ?: help')
-        right_info = f' {n_sel}/{total}{hints} '[:max(0, max_x - 2)]
-        rule_attr = curses.color_pair(_CP_CYAN)
-        label_attr = curses.color_pair(_CP_BAR_ACC) | curses.A_REVERSE
-        try:
-            stdscr.addstr(max_y - 3, 0, '─' * (max_x - 1), rule_attr)
-            stdscr.addstr(max_y - 3, max_x - len(right_info) - 1, right_info, label_attr)
-        except curses.error:
-            pass
-        try:
-            stdscr.addstr(max_y - 1, 0, '─' * (max_x - 1), rule_attr)
-        except curses.error:
-            pass
-        try:
-            if searching:
+            hints = '  Enter: resume  →←: groups  Alt+H: hop  Alt+N: new  Alt+K: keys'
+            right_info = f' {n_match}/{total}{hints} '[:max(0, max_x - 2)]
+            rule_attr = curses.color_pair(_CP_CYAN)
+            label_attr = curses.color_pair(_CP_BAR_ACC) | curses.A_REVERSE
+            notes = []
+            if state.get('pending'):
+                notes.append(f"counting messages, {state['pending']} sessions left")
+            if state.get('errors'):  # never a silent blank: say what could not be read
+                notes.append(f"⚠ {len(state['errors'])} transcript(s) unreadable: "
+                             + os.path.basename(next(iter(state['errors']))))
+            if state.get('bg_error'):
+                notes.append(f"⚠ refresh failed: {state['bg_error']}")
+            try:
+                stdscr.addstr(max_y - 3, 0, '─' * (max_x - 1), rule_attr)
+                if notes:
+                    stdscr.addstr(max_y - 3, 2, (' ' + ' · '.join(notes) + ' ')[:max(0, max_x - len(right_info) - 4)],
+                                  curses.color_pair(_CP_YELLOW) | curses.A_BOLD)
+                stdscr.addstr(max_y - 3, max_x - len(right_info) - 1, right_info, label_attr)
+            except curses.error:
+                pass
+            try:
+                stdscr.addstr(max_y - 1, 0, '─' * (max_x - 1), rule_attr)
+            except curses.error:
+                pass
+            try:
                 stdscr.addstr(max_y - 2, 0, '❯ ', curses.color_pair(_CP_CYAN) | curses.A_BOLD)
-                stdscr.addstr(max_y - 2, 2, query[:max_x - 3] + '▏')
-            else:
-                stdscr.addstr(max_y - 2, 0, '  press / to search', curses.A_DIM)
-        except curses.error:
-            pass
+                if query:
+                    stdscr.addstr(max_y - 2, 2, query[:max_x - 3] + '▏')
+                else:
+                    stdscr.addstr(max_y - 2, 2, 'type to search', curses.A_DIM)
+            except curses.error:
+                pass
 
-        stdscr.refresh()
+            stdscr.refresh()
 
-        ch = stdscr.getch()
-        if ch == -1 or ch == curses.KEY_RESIZE:
+        ch = _getkey(stdscr, 1000)
+        if ch == -1:
             continue
-        act = _key_action(ch, searching)
-        if act == 'up':
-            if cursor > 0:
-                cursor -= 1
-        elif act == 'down':
-            if cursor < n_sel - 1:
-                cursor += 1
-        elif act == 'search':
-            searching = True
-        elif act == 'clear':
-            searching, query, cursor, scroll = False, '', 0, 0
+        dirty = True
+        if ch == curses.KEY_RESIZE:
+            continue
+        act = _key_action(ch)
+        if act in ('up', 'down', 'pgup', 'pgdn', 'home', 'end'):
+            step = {'up': -1, 'down': 1, 'pgup': -max(1, list_h - 1), 'pgdn': max(1, list_h - 1),
+                    'home': -n_sel, 'end': n_sel}[act]
+            cursor = max(0, min(n_sel - 1, cursor + step))
+            sel_key = None
+        elif act == 'expand':
+            if cur_row and cur_row.get('group'):
+                expanded.add(cur_row['group'])
+        elif act == 'collapse':
+            if cur_row and cur_row.get('group'):
+                expanded.discard(cur_row['group'])
+            elif cur_row and cur_row.get('parent'):
+                expanded.discard(cur_row['parent'])
+                sel_key = 'g:' + cur_row['parent']
+        elif act == 'expand_all':
+            expanded |= _all_groups(sessions, scope)
+        elif act == 'collapse_all':
+            if cur_row and cur_row.get('parent'):
+                sel_key = 'g:' + cur_row['parent']
+            expanded.clear()
         elif act == 'help':
             _show_help(stdscr, max_y, max_x)
         elif act == 'open':
-            if n_sel > 0 and cursor_row >= 0:
-                sid = rows[cursor_row]['sid']
-                if sid and sid != '__header__':
-                    for s in sessions:
-                        if s['session_id'] == sid:
-                            return s
-            return None
+            return cur_session
         elif act == 'quit':
             return None
+        elif act == 'esc':
+            if not query:
+                return None
+            query, cursor, scroll, sel_key = '', 0, 0, None
         elif act == 'scope':
             scope = 'all' if scope == 'cwd' else 'cwd'
-            cursor = 0
-            scroll = 0
+            cursor, scroll, sel_key = 0, 0, None
         elif act == 'view':
             view_idx = (view_idx + 1) % len(VIEWS)
-            cursor = 0
-            scroll = 0
+            cursor, scroll, sel_key = 0, 0, None
         elif act == 'backspace':
-            if query:
-                query = query[:-1]
-                cursor = 0
-                scroll = 0
-            else:
-                searching = False
+            query = query[:-1]
+            cursor, scroll, sel_key = 0, 0, None
         elif act == 'note' and cur_session:
             task_key = cur_session.get('task_key')
             if task_key:
@@ -1426,6 +1714,7 @@ def _pick_loop(stdscr, state):
                 idx = STATUSES.index(cur_status) if cur_status in STATUSES else 0
                 new_status = STATUSES[(idx + 1) % len(STATUSES)]
                 _set_task_status(task_key, new_status)
+                state['version'] += 1
                 stdscr.clear()
         elif act == 'rename' and cur_session:
             tp = cur_session.get('transcript', '')
@@ -1436,7 +1725,8 @@ def _pick_loop(stdscr, state):
                 cur_session['title'] = new
                 cur_session['renamed'] = True
                 cur_session['task_key'] = extract_task_key(new)
-                state['sig'] = _transcript_signature()
+                state['version'] += 1
+                state['wake'].set()
             stdscr.clear()
         elif act == 'delete' and cur_session:  # trash, with confirm
             tp = cur_session.get('transcript', '')
@@ -1445,13 +1735,12 @@ def _pick_loop(stdscr, state):
                 if _confirm(stdscr, max_y, max_x, f' Delete "{title[:max_x - 24]}"?  (y/N) '):
                     _trash_session(tp)
                     state['sessions'] = [s for s in sessions if s.get('transcript') != tp]
-                    state['sig'] = _transcript_signature()
-                    cursor = 0
-                    scroll = 0
+                    state['version'] += 1
+                    state['wake'].set()
+                    cursor, scroll, sel_key = 0, 0, None
                 stdscr.clear()
         elif act == 'refresh':
-            state['sessions'] = scan_transcripts()
-            state['sig'] = _transcript_signature()
+            state['wake'].set()
             stdscr.clear()
         elif act == 'hop' and cur_session:  # continue this session in a new one
             msg = _text_input(stdscr, max_y, max_x, ' Hop. Message for the next session (Enter: none, Esc: cancel): ')
@@ -1472,8 +1761,7 @@ def _pick_loop(stdscr, state):
             stdscr.clear()
         elif act == 'type':
             query += chr(ch)
-            cursor = 0
-            scroll = 0
+            cursor, scroll, sel_key = 0, 0, None
 
 
 # ── Task picker (new session from a tracker task) ───────────────────
@@ -1632,7 +1920,7 @@ def _task_pick_loop(stdscr, conn, scope, sessions):
                 pass
             stdscr.refresh()
 
-            ch = stdscr.getch()
+            ch = _getkey(stdscr, 150)
             if ch == -1 or ch == curses.KEY_RESIZE:
                 continue
             if ch in (27, 3):
@@ -1672,30 +1960,53 @@ def _run_curses(fn):
     os.environ.setdefault('ESCDELAY', '25')
     try:
         return curses.wrapper(fn)
-    except curses.error:
+    except (curses.error, KeyboardInterrupt):  # Ctrl+C quits quietly
         return None
 
 
 def _bg_refresh(state, stop_evt):
-    """Watch transcripts; re-scan only when the cheap signature changes."""
-    while not stop_evt.wait(1.0):
+    """Keep the open picker's list current: once a second stat every transcript
+    and parse only what changed; meanwhile finish the quick-read entries (full
+    parse for message count and peak context) in short slices."""
+    cache = state['cache']
+    last_save = time.time()
+    while not stop_evt.is_set():
         try:
-            sig = _transcript_signature()
-            if sig != state['sig']:
-                fresh = scan_transcripts()
-                state['sessions'] = fresh
-                state['sig'] = sig
-        except Exception:
-            pass
+            changed = cache.refresh()
+            slice_end = time.time() + 0.5
+            for key in cache.pending():
+                if stop_evt.is_set() or time.time() > slice_end:
+                    break
+                changed = cache.complete_one(key) or changed
+            pending = len(cache.pending())
+            if changed or pending != state.get('pending') or dict(cache.errors) != state.get('errors'):
+                state['sessions'] = cache.sessions()
+                state['pending'] = pending
+                state['errors'] = dict(cache.errors)
+                state['version'] += 1
+            state['bg_error'] = None
+            if cache.dirty and (not pending or time.time() - last_save > 10):
+                cache.save()
+                last_save = time.time()
+        except Exception as e:  # shown in the picker, never swallowed
+            state['bg_error'] = f"{type(e).__name__}: {e}"
+            pending = 0
+        if not pending:
+            state['wake'].wait(1.0)
+            state['wake'].clear()
 
 
 def cmd_pick():
-    sessions = scan_transcripts()
+    cache = SessionCache.load()
+    cache.refresh()
+    sessions = cache.sessions()
     if not sessions:
         print("No sessions found.")
         return
 
-    state = {'sessions': sessions, 'sig': _transcript_signature()}
+    state = {'sessions': sessions, 'version': 0, 'cache': cache,
+             'pending': len(cache.pending()), 'errors': dict(cache.errors),
+             'wake': threading.Event(), 'expanded': _load_open_groups()}
     stop_evt = threading.Event()
     worker = threading.Thread(target=_bg_refresh, args=(state, stop_evt), daemon=True)
     worker.start()
@@ -1704,6 +2015,9 @@ def cmd_pick():
         selected = _run_curses(lambda stdscr: _pick_loop(stdscr, state))
     finally:
         stop_evt.set()
+        state['wake'].set()
+        _save_open_groups(state['expanded'])
+        cache.save()
 
     if not selected:
         return

@@ -30,7 +30,7 @@ All three are planned; they share one adapter layer, so later phases are cheap.
 |---|---|---|
 | 0 | Refactor: `new` uses the configured naming templates | removes a DRY bug the rest builds on |
 | 1 | Adapter layer, Linear and YouTrack adapters, `csm new SET-1234` auto-title, `csm tasks`, `csm connections` | the biggest win for the least code |
-| 2 | Task search in the picker: Ctrl+T (and `csm new` with no args) opens a search with a list and a detail pane | browse and pick without knowing the key |
+| 2 | Task search in the picker: Alt+N (was Ctrl+T until BIT-2; and `csm new` with no args) opens a search with a list and a detail pane | browse and pick without knowing the key |
 | 3 | Shell TAB completion for `csm new <TAB>` (zsh and bash), served from a local cache | fast muscle-memory path |
 
 ---
@@ -198,8 +198,9 @@ thread) updates it. Default TTL 10 min, configurable. It never stores tokens.
 
 ## Phase 2: task search in the picker
 
-- **Ctrl+T** in the picker, or `csm new` with no arguments, opens the "New
-  session from task" view. Ctrl+N is not available: it is already Down.
+- **Alt+N** in the picker (Ctrl+T until BIT-2 moved every picker command to
+  Alt + first letter), or `csm new` with no arguments, opens the "New
+  session from task" view.
 - Layout: a search line at the top; a task list (`KEY  status  title`) on the
   left; on the right or bottom a detail pane with the title, status, assignee,
   URL and the first N lines of the description.
@@ -211,7 +212,7 @@ thread) updates it. Default TTL 10 min, configurable. It never stores tokens.
   sessions, the view shows that and offers the next session number instead of
   `.001`.
 
-As built: `_task_pick_loop` (one screen, used by Ctrl+T and `csm new`),
+As built: `_task_pick_loop` (one screen, used by Alt+N and `csm new`),
 `_task_worker` (background `recent()` + debounced `search()`; results the
 tracker matched on other fields stay visible), `_next_session_number`.
 Shared with the main picker: `_init_curses`, `_sync_size`, `_run_curses` (Esc
@@ -232,7 +233,7 @@ the main picker), `_flash`.
 
 ## Next ideas (not planned yet)
 
-- Prefetch on picker start so Ctrl+T opens with fresh data.
+- Prefetch on picker start so Alt+N opens with fresh data.
 - Show the tracker status of the selected session's ticket in the detail panel.
 - More adapters (Jira, GitHub Issues) as separate files.
 

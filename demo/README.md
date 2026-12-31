@@ -50,8 +50,8 @@ zoom, see `STORYBOARD.md`.
 
 ## Tweaking the walkthrough
 
-Edit `demo.tape`. Keys are sent literally (`Down`, `Tab`, `Shift+Tab`, `Ctrl+E`,
-`Ctrl+S`, `Type "…"`, `Sleep`). Change `Set Theme` / `Set FontSize` / `Set Width`
+Edit `demo.tape`. Keys are sent literally (`Down`, `Right`, `Left`, `Tab`,
+`Shift+Tab`, `Alt+r`, `Alt+S`, `Type "…"`, `Sleep`). Change `Set Theme` / `Set FontSize` / `Set Width`
 to restyle. The font is `DejaVu Sans Mono` because it's the bundled font that
 contains the status glyphs (`◐ ◌`); most real terminals render those fine in any font.
 
@@ -101,8 +101,12 @@ named `csm-vhs` (built by `build.sh`); `make_video.sh` reuses it.
   `claude --resume`, which isn't installed in the container. The tape ends with
   `Escape`. `cd /home/dev/payments` (dir created in `Dockerfile`) before launch
   so "Current" scope is populated on the first frame.
-- **VHS keys:** navigation uses named keys (`Down`, `Tab`, `Shift+Tab`, `Ctrl+E`,
-  `Ctrl+S`, `Ctrl+R`) — `Shift+Tab` works. `Type "…"` for text.
+- **VHS keys:** navigation uses named keys (`Down`, `Right`, `Left`, `Tab`,
+  `Shift+Tab`); picker commands are `Alt+<letter>` (VHS supports `Alt+` since
+  its 2025-02 parser change, and the image is `vhs:latest`). Write `Alt+S` and
+  `Alt+M` with a capital: VHS reads a bare `s`, `m` or `ms` as a time unit and
+  rejects `Alt+s` ("Expected alt character"); csm ignores Shift on Alt keys.
+  Typing searches, so `Type "…"` filters the list.
 - **ffmpeg `drawtext`:** `:` is the option separator — keep it out of caption/card
   text (use `-` / `to`). UTF-8 text is fine. Fonts live at
   `/usr/share/fonts/truetype/dejavu/` (`DejaVuSans-Bold.ttf`, etc.).

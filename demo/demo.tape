@@ -29,18 +29,22 @@ Type "csm"
 Enter
 Sleep 2.5s
 
-# Browse this project's sessions (note the tree group + status icons)
-Down 2
-Sleep 1s
+# Browse this project's sessions; a ticket group is one row (its newest session)
 Down 1
+Sleep 1s
+# Right opens the group to every session of the ticket, Left closes it
+Right
+Sleep 1.5s
+Down 1
+Sleep 1s
+Left
 Sleep 1.2s
 
 # Tab → All scope: every project, every session
 Tab
 Sleep 2s
 
-# Fuzzy search: / enters search mode, Esc clears it
-Type "/"
+# Typing searches at once (groups with matches open); Esc clears it
 Type "oauth"
 Sleep 1.8s
 Escape
@@ -58,22 +62,24 @@ Sleep 1.3s
 Shift+Tab
 Sleep 1s
 
-# Toggle a task's status (open → wip → done → blocked)
-Ctrl+S
-Sleep 1.3s
-Ctrl+S
-Sleep 1.3s
-
-# Rename the selected session inline
-Ctrl+E
+# Rename the selected session inline: Alt+R
+# (before the status: the status belongs to the task name, which includes the title)
+Alt+r
 Sleep 800ms
 Type " (now with split payments)"
 Sleep 600ms
 Enter
 Sleep 1.5s
 
-# Refresh picks up external changes
-Ctrl+R
+# Toggle a task's status (open → wip → done → blocked): Alt+S
+# (capital S: VHS reads a bare "s" as seconds; csm ignores Shift on Alt keys)
+Alt+S
+Sleep 1.3s
+Alt+S
+Sleep 1.3s
+
+# Alt+U updates the list now (it also follows changes by itself)
+Alt+u
 Sleep 1.2s
 
 # Detail panel: notes, branch, context, last message

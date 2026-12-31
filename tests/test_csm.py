@@ -295,5 +295,35 @@ class TestPickerKeys(unittest.TestCase):
         for needed in ("hop", "new", "rename", "note", "status", "delete", "panel", "search", "help"):
             self.assertIn(needed, acts)
 
+
+class TestEnsureCwd(unittest.TestCase):
+    """A directory that was removed or remounted under the shell."""
+
+    def setUp(self):
+        self.old_cwd, self.old_pwd = os.getcwd(), os.environ.get("PWD")
+        self.base = os.path.realpath(tempfile.mkdtemp())
+        self.gone = os.path.join(self.base, "share")
+        os.mkdir(self.gone)
+        os.chdir(self.gone)
+        os.rmdir(self.gone)
+        os.environ["PWD"] = self.gone
+
+    def tearDown(self):
+        os.chdir(self.old_cwd)
+        if self.old_pwd is None:
+            os.environ.pop("PWD", None)
+        else:
+            os.environ["PWD"] = self.old_pwd
+        shutil.rmtree(self.base, ignore_errors=True)
+
+    def test_reenters_pwd_when_the_path_exists_again(self):
+        os.mkdir(self.gone)
+        self.assertTrue(ccs._ensure_cwd())
+        self.assertEqual(os.getcwd(), self.gone)
+
+    def test_false_when_the_path_is_really_gone(self):
+        self.assertFalse(ccs._ensure_cwd())
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -2510,8 +2510,32 @@ def cmd_config(init=False):
 
 # ── Main ─────────────────────────────────────────────────────────────
 
+def _ensure_cwd():
+    """Re-enter $PWD when the current directory is gone.
+
+    After a network share is remounted (e.g. resume from sleep), shells opened
+    before it still sit in the old, detached mount: os.getcwd() fails although
+    the path exists again. Entering it again by path fixes that, also for the
+    claude process started from here.
+    """
+    try:
+        os.getcwd()
+        return True
+    except FileNotFoundError:
+        pass
+    try:
+        os.chdir(os.environ.get('PWD') or '')
+        os.getcwd()
+        return True
+    except OSError:
+        return False
+
+
 def main():
     args = sys.argv[1:]
+    if args[:1] != ['hook'] and not _ensure_cwd():
+        print("The current directory no longer exists. cd to an existing one and try again.", file=sys.stderr)
+        sys.exit(1)
     if not args:
         cmd_pick()
         return

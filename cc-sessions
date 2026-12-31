@@ -61,6 +61,9 @@ HOP_PENDING_DIR = str(CLAUDE_DIR / "csm" / "hop-pending")
 # (a new Timeline line in its task log) make it hop; the marker moves to each successor.
 GRIND_DIR = str(CLAUDE_DIR / "csm" / "grind")
 MAX_GRIND_HOPS = 30
+SUCCESSOR_WAIT = 30  # csm attach: seconds to look for the next session after the attached one stopped
+ATTACH_POLL = 3      # csm attach: seconds between `claude agents` checks while it looks
+EXIT_POLL = 0.5      # csm attach: seconds between checks of the attached transcript for /exit
 NOTES_DIR = CLAUDE_DIR / "task-notes"
 TRASH_DIR = CLAUDE_DIR / "trash"
 
@@ -3054,6 +3057,7 @@ def cmd_resume(query):
     """csm resume TICKET|TITLE|ID: continue a session (newest match) as a Claude Code background
     session and attach this terminal to it, so its hops stay in the tab. An ended terminal session
     keeps its conversation, ID and name; a running background session is just attached."""
+    print(f"→ finding {query} (reading the session list takes a few seconds)", file=sys.stderr, flush=True)
     match = _find_hop_session(scan_transcripts(), query, None, os.getcwd())
     if not match:
         print(f"csm: no session matching {query!r}", file=sys.stderr)
@@ -3172,6 +3176,8 @@ def _chain_head(agents, prefix):
     ("SET-7" or "SET-7/2"), or None."""
     live = []
     for a in agents:
+        if not a.get('id'):  # a terminal (interactive) session: `claude attach` cannot open it
+            continue
         name = a.get('name') or ''
         if not (name == prefix or name.startswith(prefix + '/') or name.startswith(prefix + '.')
                 or name.startswith(prefix + ':')):
@@ -3187,28 +3193,107 @@ def _chain_head(agents, prefix):
     return max(live, key=lambda x: x[0])[1] if live else None
 
 
+def _session_transcript(session_id):
+    """The transcript file of a session (in any project folder), or None."""
+    hits = list(PROJECTS_DIR.glob(f"*/{session_id}.jsonl")) if session_id else []
+    return hits[0] if hits else None
+
+
+def _typed_exit(path, offset):
+    """(whether /exit was typed in the session after byte offset, the new offset). Reads only the
+    whole lines appended since offset; tool output that quotes the command does not count."""
+    try:
+        with open(path, 'rb') as f:
+            f.seek(offset)
+            data = f.read()
+    except OSError:
+        return False, offset
+    end = data.rfind(b'\n') + 1
+    found = False
+    for line in data[:end].splitlines():
+        if b'/exit</command-name>' not in line:
+            continue
+        try:
+            d = json.loads(line)
+        except ValueError:
+            continue
+        content = (d.get('message') or {}).get('content')
+        if d.get('type') == 'user' and isinstance(content, str) and \
+                content.lstrip().startswith('<command-name>/exit</command-name>'):
+            found = True
+    return found, offset + end
+
+
+def _attach_until_exit(head):
+    """Run `claude attach` on head until the user leaves it. True when /exit was typed in it: Claude
+    then shows its agent view and the session keeps running, so csm closes that view itself."""
+    path = _session_transcript(head.get('sessionId'))
+    offset = path.stat().st_size if path else 0  # a successor's transcript may not exist yet
+    proc = subprocess.Popen(['claude', 'attach', head['id']])
+    typed = False
+    while proc.poll() is None and not typed:
+        try:
+            path = path or _session_transcript(head.get('sessionId'))
+            if path:
+                typed, offset = _typed_exit(path, offset)
+            if not typed:
+                time.sleep(EXIT_POLL)
+        except KeyboardInterrupt:  # Ctrl+C belongs to the attached session
+            continue
+    if typed:
+        proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+        return True
+    return bool(path) and _typed_exit(path, offset)[0]  # /exit written just before the view closed
+
+
+def _end_attached(head):
+    """/exit in an attached session: stop it and take it off `claude agents`. A session that runs in
+    a git worktree is only stopped, because `claude rm` also deletes a session's worktree."""
+    name, short, cwd = head.get('name') or head['id'], head['id'], head.get('cwd')
+    subprocess.run(['claude', 'stop', short], capture_output=True, text=True)
+    if cwd and not worktree_info(cwd):
+        subprocess.run(['claude', 'rm', short], capture_output=True, text=True)
+    g = _parse_title(name) or {}
+    print(f"csm: ended {name} (/exit). Its conversation is kept: csm resume {g.get('ticket') or short}")
+
+
 def cmd_attach(prefix, wait=180):
     """csm attach TICKET[/N]: attach this terminal to the newest live session of the chain; when
-    it hops (stops itself), attach to its successor; ends when no successor shows up."""
+    it hops (stops itself), attach to its successor; ends when no successor shows up. /exit in the
+    attached session ends that session and returns to the shell; leaving it (← or Ctrl+Z) keeps
+    it running."""
     seen = set()
-    while True:
-        head, deadline = None, time.time() + wait
-        while time.time() < deadline:
-            head = _chain_head(_agents(), prefix)
-            if head and head['id'] not in seen:
-                break
-            head = None
-            time.sleep(3)
-        if not head:
-            print(f"csm attach: no new session of {prefix} within {wait}s; done.")
-            return
-        seen.add(head['id'])
-        print(f"→ attaching {head.get('name')} ({head['id']})", file=sys.stderr)
-        subprocess.run(['claude', 'attach', head['id']])
-        again = _chain_head(_agents(), prefix)
-        if again and again['id'] == head['id']:
-            print(f"csm attach: you left {head.get('name')}; it keeps running (claude attach {head['id']}).")
-            return
+    try:
+        while True:
+            head, deadline = None, time.time() + wait
+            while time.time() < deadline:
+                head = _chain_head(_agents(), prefix)
+                if head and head['id'] not in seen:
+                    break
+                head = None
+                time.sleep(ATTACH_POLL)
+            if not head:
+                print(f"csm attach: no new session of {prefix} within {wait:g}s; done.")
+                return
+            seen.add(head['id'])
+            print(f"→ attaching {head.get('name')} ({head['id']})", file=sys.stderr)
+            if _attach_until_exit(head):
+                _end_attached(head)
+                return
+            again = _chain_head(_agents(), prefix)
+            if again and again['id'] == head['id']:
+                print(f"csm attach: you left {head.get('name')}; it keeps running (claude attach {head['id']}).")
+                return
+            # it stopped: a hop starts its successor before it stops, so that one shows up at once
+            wait = SUCCESSOR_WAIT
+            print(f"→ {head.get('name')} stopped; looking for the next session of {prefix}", file=sys.stderr)
+    except KeyboardInterrupt:
+        print(f"\ncsm attach: stopped waiting for {prefix}.", file=sys.stderr)
 
 
 # ── Shell completion ────────────────────────────────────────────────

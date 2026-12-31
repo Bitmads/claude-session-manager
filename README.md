@@ -192,6 +192,13 @@ attaches the terminal (`claude attach`) to the newest live session of the chain
 and re-attaches to each successor. Needs a Claude Code version with background
 sessions (`claude --bg`, `claude agents --json`).
 
+Leaving an attached session: `/exit` ends it (`claude stop`, then `claude rm`
+so it leaves the agent list; a session in a git worktree is only stopped,
+because `claude rm` also deletes a session's worktree) and returns to the
+shell. Without csm, `/exit` in a background session only opens Claude's agent
+view, and the session keeps running. `←` (agent view) or `Ctrl+Z` leave it
+running. The conversation is always kept: `csm resume SET-123` brings it back.
+
 The `/hop` skill does three things in the current session before hopping:
 
 1. Updates READMEs, plan files, docs, and comments to reflect the whole session.

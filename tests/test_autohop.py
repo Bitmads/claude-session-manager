@@ -9,6 +9,7 @@ import os
 import pathlib
 import stat
 import tempfile
+import threading
 import unittest
 from contextlib import redirect_stdout, redirect_stderr
 
@@ -164,6 +165,7 @@ class AutoHop(unittest.TestCase):
                                              "sessionId": self.match["session_id"], "name": self.match["title"]}])
         self.assertEqual(calls, [])
         self.assertEqual(attached, ["SET-7/2"])
+        self.assertIn("→ finding SET-7", out)  # said at once: the transcript scan takes seconds
 
     def test_resume_refuses_a_session_still_open_in_a_terminal(self):
         out, calls, attached = self.resume([{"kind": "interactive", "status": "idle", "pid": 1,
@@ -202,6 +204,126 @@ class AutoHop(unittest.TestCase):
         self.assertEqual(ccs._chain_head(agents, "SET-7")["id"], "b2")
         self.assertEqual(ccs._chain_head(agents, "SET-7/2")["id"], "b2")
         self.assertIsNone(ccs._chain_head(agents[:1], "SET-7"))
+
+    def test_chain_head_skips_terminal_sessions(self):
+        # an interactive session has no id: `claude attach` cannot open it
+        agents = [{"id": "a1", "name": "SET-7/2.003: Saves", "status": "idle", "kind": "background"},
+                  {"id": None, "name": "SET-7/2.004: Saves", "status": "idle", "kind": "interactive"}]
+        self.assertEqual(ccs._chain_head(agents, "SET-7")["id"], "a1")
+
+
+EXIT_LINE = json.dumps({"type": "user", "message": {"role": "user", "content":
+                        "<command-name>/exit</command-name>\n  <command-message>exit</command-message>"}})
+
+ATTACH_FAKE = """#!/bin/sh
+printf '%s' "$*" | tr '\\n' '|' >> "$FAKE_LOG"; echo >> "$FAKE_LOG"
+if [ "$1" = "agents" ]; then cat "$FAKE_AGENTS"; fi
+if [ "$1" = "attach" ]; then
+  if [ -n "$FAKE_NEXT_AGENTS" ] && [ "$2" = "a1" ]; then cp "$FAKE_NEXT_AGENTS" "$FAKE_AGENTS"; fi
+  if [ -n "$FAKE_TYPE_EXIT" ]; then printf '%s\\n' "$FAKE_TYPE_EXIT" >> "$FAKE_TRANSCRIPT"; exec sleep 30; fi
+fi
+"""
+
+
+class AttachExit(unittest.TestCase):
+    """csm attach: /exit in the attached session ends it; detaching or a hop keep the old behavior."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        t = pathlib.Path(self.tmp.name)
+        (t / "bin").mkdir()
+        fake = t / "bin" / "claude"
+        fake.write_text(ATTACH_FAKE)
+        fake.chmod(fake.stat().st_mode | stat.S_IEXEC)
+        self.log = t / "calls.log"
+        self.old_env = dict(os.environ)
+        self.old = (ccs.PROJECTS_DIR, ccs.SUCCESSOR_WAIT, ccs.ATTACH_POLL, ccs.EXIT_POLL, ccs.worktree_info)
+        ccs.PROJECTS_DIR = t / "projects"
+        ccs.SUCCESSOR_WAIT, ccs.ATTACH_POLL, ccs.EXIT_POLL = 0.3, 0.05, 0.05
+        self.worktree = None
+        ccs.worktree_info = lambda path: self.worktree
+        self.transcript = ccs.PROJECTS_DIR / "-some-project" / "sid-a1.jsonl"
+        self.transcript.parent.mkdir(parents=True)
+        self.transcript.write_text(EXIT_LINE + "\n")  # an /exit from before this attach never counts
+        os.environ.update(PATH=f"{t / 'bin'}:{os.environ['PATH']}", FAKE_LOG=str(self.log),
+                          FAKE_TRANSCRIPT=str(self.transcript), FAKE_AGENTS=str(t / "agents.json"))
+        self.agents(t / "agents.json", [self.row("a1", "SET-7/2.003: Saves")])
+
+    def tearDown(self):
+        (ccs.PROJECTS_DIR, ccs.SUCCESSOR_WAIT, ccs.ATTACH_POLL, ccs.EXIT_POLL, ccs.worktree_info) = self.old
+        os.environ.clear()
+        os.environ.update(self.old_env)
+        self.tmp.cleanup()
+
+    @staticmethod
+    def row(short, name):
+        return {"id": short, "sessionId": f"sid-{short}", "kind": "background", "status": "idle",
+                "state": "done", "name": name, "cwd": "/somewhere"}
+
+    @staticmethod
+    def agents(path, rows):
+        pathlib.Path(path).write_text(json.dumps(rows))
+
+    def attach(self):
+        out = io.StringIO()
+        start = ccs.time.time()
+        with redirect_stdout(out), redirect_stderr(out):
+            ccs.cmd_attach("SET-7/2", wait=2)
+        calls = [c for c in self.log.read_text().splitlines() if not c.startswith("agents")]
+        return out.getvalue(), calls, ccs.time.time() - start
+
+    def test_exit_stops_and_removes_the_session_and_returns_to_the_shell(self):
+        os.environ["FAKE_TYPE_EXIT"] = EXIT_LINE
+        out, calls, took = self.attach()
+        self.assertEqual(calls, ["attach a1", "stop a1", "rm a1"])
+        self.assertLess(took, 5)  # the agent view (sleep 30 here) was closed, not waited for
+        self.assertIn("csm resume", out)
+
+    def test_exit_in_a_worktree_session_only_stops_it(self):
+        # `claude rm` deletes a session's worktree: never for a session that runs in one
+        self.worktree = {"path": "/w", "main": "/m", "branch": "SET-7/2"}
+        os.environ["FAKE_TYPE_EXIT"] = EXIT_LINE
+        out, calls, _ = self.attach()
+        self.assertEqual(calls, ["attach a1", "stop a1"])
+
+    def test_tool_output_that_quotes_exit_does_not_end_the_session(self):
+        os.environ["FAKE_TYPE_EXIT"] = json.dumps({"type": "user", "message": {"content": [
+            {"type": "tool_result", "content": "<command-name>/exit</command-name>"}]}})
+        self.agents(os.environ["FAKE_AGENTS"], [self.row("a1", "SET-7/2.003: Saves")])
+        p = subprocess.Popen  # the fake attach sleeps: end it as the user would (leave the session)
+        def popen(cmd, *a, **kw):
+            proc = p(cmd, *a, **kw)
+            threading.Timer(0.5, proc.terminate).start()
+            return proc
+        ccs.subprocess.Popen = popen
+        try:
+            out, calls, _ = self.attach()
+        finally:
+            ccs.subprocess.Popen = p
+        self.assertEqual(calls, ["attach a1"])
+        self.assertIn("keeps running", out)
+
+    def test_leaving_without_exit_keeps_the_session_running(self):
+        out, calls, _ = self.attach()
+        self.assertEqual(calls, ["attach a1"])
+        self.assertIn("keeps running", out)
+
+    def test_a_hop_attaches_the_successor(self):
+        nxt = pathlib.Path(self.tmp.name) / "next.json"
+        self.agents(nxt, [dict(self.row("a1", "SET-7/2.003: Saves"), state="stopped", status=None),
+                          self.row("b2", "SET-7/2.004: Saves")])
+        os.environ["FAKE_NEXT_AGENTS"] = str(nxt)
+        out, calls, _ = self.attach()
+        self.assertEqual(calls, ["attach a1", "attach b2"])
+
+    def test_a_stopped_session_without_successor_does_not_wait_long(self):
+        nxt = pathlib.Path(self.tmp.name) / "next.json"
+        self.agents(nxt, [dict(self.row("a1", "SET-7/2.003: Saves"), state="stopped", status=None)])
+        os.environ["FAKE_NEXT_AGENTS"] = str(nxt)
+        out, calls, took = self.attach()
+        self.assertEqual(calls, ["attach a1"])
+        self.assertLess(took, 1.5)  # SUCCESSOR_WAIT, not the 2 s start wait
+        self.assertIn("SET-7/2", out)
 
 
 if __name__ == "__main__":

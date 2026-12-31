@@ -120,6 +120,37 @@ Which tracker a ticket or folder uses is set in `~/.claude/csm.json`:
 Adding a tracker is one file in `adapters/` (or `~/.claude/csm/adapters/`),
 no core changes. See [CONTRIBUTING.md](CONTRIBUTING.md#adding-a-tracker-adapter).
 
+### Project profiles and port blocks
+
+```bash
+csm profile               # this project's tracker, chat, notes, ports and git rules
+csm profile --check       # check every profile and port block
+csm ports                 # this project's port block (web, api, postgres, redis, ...)
+csm ports --save          # write .env.ports for compose and the dev servers
+csm ports --free          # next free block
+```
+
+A `folders` entry in `~/.claude/csm.json` is the project's profile. The
+session-start hook prints it, so every agent knows the tracker, chat, notes,
+ports and whether it may push. Each project owns a block of 100 ports
+(block 1 = 20100-20199) with the same offset per service everywhere
+(postgres +32, redis +33, ...); offsets 50-99 are five git worktree slots of
+10 ports. Design: [docs/plans/project-profiles.md](docs/plans/project-profiles.md).
+
+### Worktrees (one folder per branch)
+
+```bash
+csm worktree new SET-123      # next free branch SET-123/N in <root>/<repo>/SET-123/<N>
+csm worktree new SET-123/2    # that branch (existing, on origin, or new from origin/main)
+csm worktrees                 # this project's worktrees: branch, uncommitted, unpushed
+```
+
+The root defaults to `~/.claude/worktrees`; set `"worktrees": {"root": "..."}`
+in csm.json to keep worktrees outside every IDE project (IDE file watchers
+also watch excluded folders). The git-ignored `.env*` files of the main
+checkout are copied in. Inside a worktree, `csm profile`, `csm ports` and the
+push guard use the main checkout's project.
+
 ### Hop to next session (context continuation)
 
 When context runs out, use `/hop` inside Claude Code or run from CLI:
@@ -288,6 +319,7 @@ The bottom panel (toggle with Ctrl+D) shows for the selected session:
 Task-tracker integrations are done: title lookup, task search in the picker,
 and shell completion. Ideas for what's next are in
 **[docs/plans/task-integrations.md](docs/plans/task-integrations.md)**.
+Project profiles and port blocks: **[docs/plans/project-profiles.md](docs/plans/project-profiles.md)**.
 
 ## Contributing
 

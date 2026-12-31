@@ -7,8 +7,18 @@ Usage:
     cc-sessions                              Interactive picker
     cc-sessions new TICKET[/PHASE] [Title]   Start new session (title fetched if omitted)
     cc-sessions new                          Pick a tracker task for this folder, then start
-    cc-sessions tasks [TEXT] [--from NAME]   List/search tracker tasks for this folder
+    cc-sessions tasks [TEXT] [--from NAME] [--json]
+                                             List/search tracker tasks for this folder
     cc-sessions connections                  Show trackers, folders, auth status
+    cc-sessions profile [DIR] [--json]       Show a project's profile (tracker, chat, notes, ports, git)
+    cc-sessions profile --all [--json]       Show every profile
+    cc-sessions profile --check              Check every profile and the ports config
+    cc-sessions ports [DIR] [--env|--save]   Show a project's port block, print it as env lines,
+                                             or save it to DIR/.env.ports
+    cc-sessions ports --free                 Show the next free port block
+    cc-sessions worktree new TICKET[/N] [DIR]  Make the git worktree for branch TICKET/N
+                                             (outside every IDE project, .env files copied)
+    cc-sessions worktrees [DIR]              List a project's worktrees and their unsaved work
     cc-sessions completion zsh|bash          Print shell completion (csm new <TAB>)
     cc-sessions hop [TITLE|ID] [--handoff FILE] [--message TEXT] [--dry-run]
                                              Hop to next session version
@@ -54,6 +64,30 @@ DEFAULT_CONFIG = {
         "group_template": "{ticket}/{phase}: {title}",
         # Which named group `hop` increments (must be numeric).
         "bump_field": "session",
+    },
+    "ports": {
+        # Port blocks (see "Project profiles"): project with ports.block N owns
+        # base + N*size .. base + N*size + size-1. Every service has the same
+        # offset in every project. The whole range must stay below `limit`,
+        # where Linux starts handing out ports on its own (ip_local_port_range).
+        "base": 20000,
+        "size": 100,
+        "limit": 32768,
+        # The main checkout owns offsets 0 to worktree_from-1: these standard
+        # services plus its project-specific ones (ports.extra, extra_from to
+        # worktree_from-1).
+        "offsets": {"web": 0, "mysql": 6, "mail": 25, "api": 30, "postgres": 32, "redis": 33},
+        "extra_from": 40,
+        # Offsets worktree_from to size-1: git worktree slots of worktree_size
+        # ports each (slot 1 = the first), for the servers one worktree starts.
+        "worktree_from": 50,
+        "worktree_size": 10,
+    },
+    "worktrees": {
+        # Git worktrees live outside every IDE project (PhpStorm watches even
+        # excluded folders): <root>/<repo folder name>/<TICKET>/<namespace>,
+        # one folder per branch <TICKET>/<namespace>.
+        "root": "~/.claude/worktrees",
     },
 }
 
@@ -1729,6 +1763,12 @@ def cmd_hook():
         }) + '\n')
 
     if event == 'SessionStart':
+        entry = folder_for(cwd) if cwd else None
+        if entry:
+            try:
+                print(profile_summary(resolve_profile(entry)) + '\n')
+            except Exception as e:  # a broken profile must not break session start
+                print(f"Project profile: unreadable ({e}); run `csm profile --check`.\n")
         result = {}
         if branch:
             bm = re.match(r'^([A-Za-z]+-\d+)/(\d+)$', branch)
@@ -1990,16 +2030,30 @@ def route(key=None, cwd=None):
                 if prefix in [p.upper() for p in c.get("prefixes", [])]:
                     return name, prefix
     if cwd:
-        cwd = os.path.realpath(cwd)
-        best = None
-        for f in _load_config().get("folders") or []:
-            p = os.path.realpath(os.path.expanduser(f.get("path", "")))
-            if p and (cwd == p or cwd.startswith(p.rstrip(os.sep) + os.sep)):
-                if not best or len(p) > len(best[0]):
-                    best = (p, f)
-        if best:
-            return best[1].get("connection"), best[1].get("scope")
+        f = folder_for(cwd)
+        if f:
+            return f.get("connection"), f.get("scope")
     return None, None
+
+
+def folder_for(cwd):
+    """The longest "folders" entry whose path contains cwd (the project's profile), or None.
+    Inside a git worktree under the worktree root, the profile of its main checkout."""
+    cwd = os.path.realpath(cwd)
+    root = os.path.realpath(_worktree_root())
+    if cwd == root or cwd.startswith(root + os.sep):
+        info = worktree_info(cwd)
+        if info:
+            cwd = os.path.realpath(info["main"])
+    best = None
+    for f in _load_config().get("folders") or []:
+        if not f.get("path"):
+            continue
+        p = os.path.realpath(os.path.expanduser(f["path"]))
+        if cwd == p or cwd.startswith(p.rstrip(os.sep) + os.sep):
+            if not best or len(p) > len(best[0]):
+                best = (p, f)
+    return best[1] if best else None
 
 
 def _norm_task(t):
@@ -2069,7 +2123,7 @@ def _fmt_task_line(t):
     return f"{C_BCYAN}{t['key']}{C_RESET}  {C_DIM}{status}{C_RESET}{t['title']}"
 
 
-def cmd_tasks(text=None, conn=None):
+def cmd_tasks(text=None, conn=None, as_json=False):
     scope = None
     if not conn:
         conn, scope = route(None, os.getcwd())
@@ -2082,6 +2136,9 @@ def cmd_tasks(text=None, conn=None):
     except TaskSourceError as e:
         print(f"csm: {e}", file=sys.stderr)
         sys.exit(1)
+    if as_json:
+        print(json.dumps(tasks, indent=1))
+        return
     for t in tasks:
         print(_fmt_task_line(t))
     if not tasks:
@@ -2098,6 +2155,13 @@ def cmd_connections():
         return
     folders = _load_config().get("folders") or []
     for name, c in conns.items():
+        if c.get("via") == "mcp":
+            print(f"\n{C_BWHITE}{name}{C_RESET}  type={c.get('type')}  via MCP inside Claude sessions "
+                  f"(csm does not call it)")
+            for f in folders:
+                if (f.get("chat") or {}).get("connection") == name:
+                    print(f"  {f.get('path')}  chat")
+            continue
         try:
             src = make_source(name)
             who = getattr(src, 'whoami', None)
@@ -2109,6 +2173,435 @@ def cmd_connections():
         for f in folders:
             if f.get("connection") == name:
                 print(f"  {f.get('path')}  scope={f.get('scope') or '-'}")
+
+
+# ── Project profiles ────────────────────────────────────────────────
+#
+# A "folders" entry is the project's profile: everything tools and agents must
+# know about the project, in one place. Readers ask csm instead of keeping their
+# own copy: the SessionStart hook prints it, `changelog report` and /meeting-prep
+# read `csm profile --json`, the git push guard reads git.push.
+# See docs/plans/project-profiles.md.
+#
+#   path        project folder (required); the longest match wins, like routing
+#   name        short project name (default: the folder name)
+#   connection, scope   task tracker (see "Task sources")
+#   chat        {"connection": NAME, "channels": ["#dev"]}; NAME is a connection
+#               such as {"type": "slack", "via": "mcp"} (read inside Claude sessions
+#               through that MCP server, so csm itself never calls it)
+#   notes       {"meetings": PATH, "bugs": PATH, ...}; relative to the top-level "vault"
+#   ports       {"block": N, "extra": {"otel_grpc": 40}}; see the "ports" config
+#   git         {"push": false, "changelogs_in_git": true}
+#
+# Top level: "vault" (notes root), "me" ({"github": LOGIN, "git_emails": [...]}).
+
+PROFILE_KEYS = {'path', 'name', 'connection', 'scope', 'chat', 'notes', 'ports', 'git'}
+GIT_KEYS = {'push': False, 'changelogs_in_git': True}
+PORTS_FILE = '.env.ports'
+
+
+def _ports_cfg():
+    return _load_config().get("ports") or DEFAULT_CONFIG["ports"]
+
+
+def _max_block():
+    c = _ports_cfg()
+    return (c["limit"] - c["base"] - c["size"]) // c["size"]
+
+
+def project_ports(entry):
+    """{service: port} for a profile with ports.block, standard offsets first; {} without a block."""
+    p = entry.get("ports") or {}
+    if not isinstance(p.get("block"), int):
+        return {}
+    c = _ports_cfg()
+    start = c["base"] + p["block"] * c["size"]
+    offsets = dict(c["offsets"])
+    offsets.update(p.get("extra") or {})
+    return {name: start + off for name, off in sorted(offsets.items(), key=lambda kv: kv[1])}
+
+
+def _project_name(entry):
+    return entry.get("name") or os.path.basename(os.path.realpath(os.path.expanduser(entry["path"])))
+
+
+def _note_path(path):
+    if os.path.isabs(os.path.expanduser(path)):
+        return os.path.expanduser(path)
+    vault = _load_config().get("vault") or ''
+    return os.path.join(os.path.expanduser(vault), path) if vault else path
+
+
+def resolve_profile(entry):
+    """A folders entry with names resolved and ports computed (the shape of `csm profile --json`)."""
+    conns = _connections()
+    path = os.path.realpath(os.path.expanduser(entry["path"]))
+    out = {"name": _project_name(entry), "path": path}
+    if entry.get("connection"):
+        c = conns.get(entry["connection"]) or {}
+        out["tracker"] = {"connection": entry["connection"], "type": c.get("type", ''),
+                          "scope": entry.get("scope") or ''}
+    chat = entry.get("chat")
+    if chat:
+        c = conns.get(chat.get("connection")) or {}
+        out["chat"] = {"connection": chat.get("connection", ''), "type": c.get("type", ''),
+                       "via": c.get("via", ''), "workspace": c.get("workspace", ''),
+                       "channels": list(chat.get("channels") or [])}
+    if entry.get("notes"):
+        out["notes"] = {k: _note_path(v) for k, v in entry["notes"].items()}
+    ports = project_ports(entry)
+    if ports:
+        c = _ports_cfg()
+        start = c["base"] + entry["ports"]["block"] * c["size"]
+        slots = range(start + c["worktree_from"], start + c["size"], c["worktree_size"])
+        out["ports"] = {"block": entry["ports"]["block"], "range": [start, start + c["size"] - 1],
+                        "applied": os.path.isfile(os.path.join(path, PORTS_FILE)),
+                        "services": ports,
+                        "worktrees": [[s, s + c["worktree_size"] - 1] for s in slots]}
+    git = dict(GIT_KEYS)
+    git.update(entry.get("git") or {})
+    out["git"] = git
+    return out
+
+
+def check_profiles():
+    """Every problem in the profiles and the ports config, as plain sentences ([] = all good)."""
+    cfg = _load_config()
+    conns = _connections()
+    pc = _ports_cfg()
+    problems, blocks, names, paths = [], {}, {}, {}
+    std = {o: k for k, o in pc["offsets"].items()}
+    if len(std) != len(pc["offsets"]):
+        problems.append("ports.offsets: two services share one offset")
+    if any(not 0 <= o < pc["extra_from"] for o in std):
+        problems.append(f"ports.offsets: every offset must be 0 to {pc['extra_from'] - 1}")
+    vault = cfg.get("vault")
+    if vault and not os.path.isdir(os.path.expanduser(vault)):
+        problems.append(f"vault: {vault} is not a folder")
+    me = cfg.get("me") or {}
+    if me and (not isinstance(me.get("git_emails", []), list) or not isinstance(me.get("github", ''), str)):
+        problems.append('me: needs {"github": "login", "git_emails": ["..."]}')
+    for i, e in enumerate(cfg.get("folders") or []):
+        where = f"folders[{i}]"
+        if not isinstance(e, dict) or not e.get("path"):
+            problems.append(f"{where}: needs a path")
+            continue
+        where = f"folders[{i}] ({e['path']})"
+        unknown = set(e) - PROFILE_KEYS
+        if unknown:
+            problems.append(f"{where}: unknown keys {', '.join(sorted(unknown))}")
+        real = os.path.realpath(os.path.expanduser(e["path"]))
+        if not os.path.isdir(real):
+            problems.append(f"{where}: folder does not exist")
+        if real in paths:
+            problems.append(f"{where}: same path as folders[{paths[real]}]")
+        paths[real] = i
+        name = _project_name(e)
+        if name in names:
+            problems.append(f"{where}: name {name!r} already used by folders[{names[name]}]")
+        names[name] = i
+        if e.get("connection") and e["connection"] not in conns:
+            problems.append(f"{where}: connection {e['connection']!r} does not exist")
+        chat = e.get("chat")
+        if chat is not None:
+            if not isinstance(chat, dict) or chat.get("connection") not in conns:
+                problems.append(f"{where}: chat.connection must name a connection")
+            elif not isinstance(chat.get("channels", []), list):
+                problems.append(f"{where}: chat.channels must be a list")
+        for k, v in (e.get("notes") or {}).items():
+            if not isinstance(v, str) or not os.path.isfile(_note_path(v)):
+                problems.append(f"{where}: notes.{k} file not found: {_note_path(v) if isinstance(v, str) else v!r}")
+        p = e.get("ports")
+        if p is not None:
+            b = p.get("block") if isinstance(p, dict) else None
+            if not isinstance(b, int) or isinstance(b, bool) or not 1 <= b <= _max_block():
+                problems.append(f"{where}: ports.block must be a whole number 1 to {_max_block()}")
+            elif b in blocks:
+                problems.append(f"{where}: ports.block {b} already used by folders[{blocks[b]}]")
+            else:
+                blocks[b] = i
+            extra = (p.get("extra") if isinstance(p, dict) else None) or {}
+            seen = {}
+            for k, o in extra.items():
+                if k in pc["offsets"]:
+                    problems.append(f"{where}: ports.extra.{k} is a standard service; drop it")
+                elif not isinstance(o, int) or isinstance(o, bool) or not pc["extra_from"] <= o < pc["worktree_from"]:
+                    problems.append(f"{where}: ports.extra.{k} must be {pc['extra_from']} to {pc['worktree_from'] - 1}")
+                elif o in std:
+                    problems.append(f"{where}: ports.extra.{k} uses offset {o}, the standard {std[o]} offset")
+                elif o in seen:
+                    problems.append(f"{where}: ports.extra.{k} and .{seen[o]} share offset {o}")
+                else:
+                    seen[o] = k
+        for k, v in (e.get("git") or {}).items():
+            if k not in GIT_KEYS:
+                problems.append(f"{where}: unknown git key {k!r}")
+            elif not isinstance(v, bool):
+                problems.append(f"{where}: git.{k} must be true or false")
+    for name, c in conns.items():
+        if c.get("via") == "mcp" and c.get("token_env"):
+            problems.append(f"connections.{name}: via mcp signs in through the MCP server; drop token_env")
+    return problems
+
+
+def _ports_table(services):
+    w = max(map(len, services))
+    return '\n'.join(f"  {k:<{w}}  {v}" for k, v in services.items())
+
+
+def _ports_env(prof):
+    lines = [f"# Port block {prof['ports']['block']} ({prof['ports']['range'][0]}-{prof['ports']['range'][1]}) "
+             f"for {prof['name']}. Written by `csm ports --save`; edit csm.json, not this file."]
+    lines += [f"PORT_{k.upper()}={v}" for k, v in prof["ports"]["services"].items()]
+    return '\n'.join(lines) + '\n'
+
+
+def profile_summary(prof):
+    """The short text the SessionStart hook prints."""
+    lines = [f"Project profile ({prof['name']}, from {_config_path()}; `csm profile` for all of it):"]
+    t = prof.get("tracker")
+    if t:
+        lines.append(f"  tracker: {t['type'] or t['connection']} {t['scope']}".rstrip())
+    c = prof.get("chat")
+    if c:
+        words = [c['type'] or c['connection'], c['workspace'], f"(via {c['via'].upper()})" if c['via'] else '']
+        chans = f": {', '.join(c['channels'])}" if c['channels'] else ''
+        lines.append(f"  chat: {' '.join(w for w in words if w)}{chans}")
+    for k, v in (prof.get("notes") or {}).items():
+        lines.append(f"  notes.{k}: {v}")
+    p = prof.get("ports")
+    if p:
+        if p["applied"]:
+            lines.append(f"  ports (block {p['block']}, from {PORTS_FILE}): "
+                         + ', '.join(f"{k} {v}" for k, v in p["services"].items()))
+        else:
+            lines.append(f"  ports: block {p['block']} ({p['range'][0]}-{p['range'][1]}) assigned, "
+                         f"not applied yet; the project still uses its own ports")
+    g = prof["git"]
+    lines.append(f"  git: push {'allowed' if g['push'] else 'blocked'}; "
+                 f"changelogs {'in git' if g['changelogs_in_git'] else 'local only (not committed)'}")
+    return '\n'.join(lines)
+
+
+def _profile_target(args):
+    rest = [a for a in args if not a.startswith('--')]
+    return os.path.abspath(os.path.expanduser(rest[0])) if rest else os.getcwd()
+
+
+def cmd_profile(args):
+    cfg = _load_config()
+    if '--check' in args:
+        problems = check_profiles()
+        for p in problems:
+            print(f"FAIL {p}")
+        n = len(cfg.get("folders") or [])
+        print(f"{n} profiles, {len(problems)} problems ({_config_path()})")
+        sys.exit(1 if problems else 0)
+    if '--all' in args:
+        data = {"vault": cfg.get("vault") or '', "me": cfg.get("me") or {},
+                "projects": [resolve_profile(e) for e in cfg.get("folders") or [] if e.get("path")]}
+        if '--json' in args:
+            print(json.dumps(data, indent=1))
+        else:
+            for p in data["projects"]:
+                print(profile_summary(p) + '\n')
+        return
+    target = _profile_target(args)
+    entry = folder_for(target)
+    if not entry:
+        print(f"No profile for {target}. Add a \"folders\" entry in {_config_path()}.", file=sys.stderr)
+        sys.exit(1)
+    prof = resolve_profile(entry)
+    if '--json' in args:
+        print(json.dumps(prof, indent=1))
+    else:
+        print(profile_summary(prof))
+        if prof.get("ports"):
+            print('\n' + _ports_table(prof["ports"]["services"]))
+
+
+def cmd_ports(args):
+    target = _profile_target(args)
+    entry = folder_for(target)
+    prof = resolve_profile(entry) if entry else None
+    if not prof or not prof.get("ports"):
+        print(f"No port block for {target}. Set \"ports\": {{\"block\": N}} in its folders entry "
+              f"in {_config_path()} (free blocks: `csm ports --free`).", file=sys.stderr)
+        sys.exit(1)
+    if '--env' in args:
+        print(_ports_env(prof), end='')
+    elif '--save' in args:
+        problems = check_profiles()
+        if problems:
+            print("Not saved: fix `csm profile --check` first:\n  " + '\n  '.join(problems), file=sys.stderr)
+            sys.exit(1)
+        f = pathlib.Path(prof["path"], PORTS_FILE)
+        f.write_text(_ports_env(prof))
+        print(f"Wrote {f}")
+    else:
+        p = prof["ports"]
+        print(f"{prof['name']}: block {p['block']} ({p['range'][0]}-{p['range'][1]})"
+              f"{'' if p['applied'] else ', not applied yet'}")
+        print(_ports_table(p["services"]))
+        print("  worktree slots: " + ", ".join(f"{i} {a}-{b}" for i, (a, b) in enumerate(p["worktrees"], 1)))
+
+
+def cmd_ports_free():
+    used = {(e.get("ports") or {}).get("block") for e in _load_config().get("folders") or []}
+    free = [b for b in range(1, _max_block() + 1) if b not in used]
+    print(f"Next free block: {free[0] if free else 'none'} ({len(free)} of {_max_block()} free); "
+          f"used: {', '.join(str(b) for b in sorted(x for x in used if isinstance(x, int))) or 'none'}")
+
+
+# ── Worktrees ───────────────────────────────────────────────────────
+# One folder per branch: <root>/<repo>/<TICKET>/<namespace> holds branch
+# <TICKET>/<namespace>; its sessions are named <TICKET>/<namespace>.<session>.
+
+def _worktree_root():
+    return os.path.expanduser((_load_config().get("worktrees") or {}).get("root") or DEFAULT_CONFIG["worktrees"]["root"])
+
+
+def _git(cwd, *args):
+    return subprocess.run(["git", "-C", str(cwd), *args], capture_output=True, text=True)
+
+
+def worktree_info(path):
+    """{"path", "main", "branch"} when path is inside a linked git worktree; None for a main
+    checkout or no repo."""
+    if not os.path.isdir(path):
+        return None
+    r = _git(path, "rev-parse", "--path-format=absolute", "--git-common-dir", "--absolute-git-dir",
+             "--show-toplevel")
+    if r.returncode != 0:
+        return None
+    common, gitdir, top = (r.stdout.split("\n") + ["", "", ""])[:3]
+    if not common or os.path.realpath(common) == os.path.realpath(gitdir):
+        return None
+    main = os.path.dirname(common) if os.path.basename(common) == ".git" else common
+    return {"path": top, "main": main,
+            "branch": _git(path, "branch", "--show-current").stdout.strip()}
+
+
+def _ref_exists(repo, ref):
+    return _git(repo, "show-ref", "--verify", "--quiet", ref).returncode == 0
+
+
+def _next_namespace(repo, ticket):
+    """1 + the highest <ticket>/<N> branch, local or on origin (1 when there is none)."""
+    out = _git(repo, "for-each-ref", "--format=%(refname:short)",
+               f"refs/heads/{ticket}/", f"refs/remotes/origin/{ticket}/").stdout.split()
+    nums = [int(m.group(1)) for b in out for m in [re.search(rf"{re.escape(ticket)}/(\d+)$", b)] if m]
+    return max(nums, default=0) + 1
+
+
+def _base_ref(repo):
+    head = _git(repo, "symbolic-ref", "-q", "--short", "refs/remotes/origin/HEAD").stdout.strip()
+    for ref in (head, "origin/main", "origin/master"):
+        if ref and _ref_exists(repo, f"refs/remotes/{ref}"):
+            return ref
+    return "HEAD"
+
+
+def _copy_env_files(repo, dest):
+    """Copy the main checkout's git-ignored .env* files (never from node_modules) into dest."""
+    out = _git(repo, "ls-files", "-o", "-i", "--exclude-standard", "-z", "--", ":(glob)**/.env*").stdout
+    copied = []
+    for rel in sorted(x for x in out.split("\0") if x):
+        if "node_modules" in pathlib.PurePath(rel).parts:
+            continue
+        target = pathlib.Path(dest, rel)
+        if target.exists():
+            continue
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(os.path.join(repo, rel), target)
+        copied.append(rel)
+    return copied
+
+
+def cmd_worktree_new(args):
+    """csm worktree new TICKET[/N] [DIR]: the worktree folder for branch TICKET/N (next free N
+    when not given; the ticket's newest folder when one exists)."""
+    rest = [a for a in args if not a.startswith('--')]
+    m = re.match(r'^([A-Za-z][A-Za-z0-9]*-\d+)(?:/(\d+))?$', rest[0].strip()) if rest else None
+    if not m:
+        print("Usage: csm worktree new TICKET[/N] [DIR]   e.g. csm worktree new SET-123", file=sys.stderr)
+        sys.exit(1)
+    ticket, ns = m.group(1), m.group(2)
+    target = os.path.abspath(os.path.expanduser(rest[1])) if len(rest) > 1 else os.getcwd()
+    entry = folder_for(target)
+    if not entry:
+        print(f"No project profile for {target} (see `csm profile --all`).", file=sys.stderr)
+        sys.exit(1)
+    repo = os.path.realpath(os.path.expanduser(entry["path"]))
+    ticket_dir = pathlib.Path(_worktree_root(), os.path.basename(repo), ticket)
+    if ns is None:
+        have = sorted((int(d.name) for d in ticket_dir.glob("*") if d.name.isdigit() and worktree_info(d)),
+                      reverse=True)
+        if have:
+            print(f"Worktree already there: {ticket_dir / str(have[0])} "
+                  f"(branch {ticket}/{have[0]}; a new round: csm worktree new {ticket}/{have[0] + 1})")
+            return
+    for ref in (f"refs/heads/{ticket}", f"refs/remotes/origin/{ticket}"):
+        if _ref_exists(repo, ref):
+            print(f"csm: branch {ticket} exists, and git cannot add {ticket}/N next to it. "
+                  f"Work on {ticket} itself, or rename it first.", file=sys.stderr)
+            sys.exit(1)
+    _git(repo, "fetch", "-q", "origin")
+    ns = int(ns) if ns else _next_namespace(repo, ticket)
+    branch, path = f"{ticket}/{ns}", ticket_dir / str(ns)
+    if worktree_info(path):
+        print(f"Worktree already there: {path} (branch {branch})")
+        return
+    if _ref_exists(repo, f"refs/heads/{branch}"):
+        r, source = _git(repo, "worktree", "add", str(path), branch), "existing branch"
+    elif _ref_exists(repo, f"refs/remotes/origin/{branch}"):
+        r, source = _git(repo, "worktree", "add", "--no-track", "-b", branch, str(path),
+                         f"origin/{branch}"), f"origin/{branch}"
+    else:
+        base = _base_ref(repo)
+        r, source = _git(repo, "worktree", "add", "--no-track", "-b", branch, str(path), base), base
+    if r.returncode != 0:
+        print(f"csm: git worktree add failed: {r.stderr.strip()}", file=sys.stderr)
+        sys.exit(1)
+    copied = _copy_env_files(repo, path)
+    print(f"Worktree: {path}")
+    print(f"Branch:   {branch} (from {source})")
+    print(f"Copied:   {', '.join(copied) if copied else 'no .env files'}")
+    print(f"Session:  {ticket}/{ns}.001")
+    print(f"Start:    cd {shlex.quote(str(path))} && csm new {ticket}/{ns}")
+
+
+def cmd_worktrees(args):
+    """csm worktrees [DIR]: the project's linked worktrees with branch and unsaved work."""
+    target = _profile_target(args)
+    entry = folder_for(target)
+    if not entry:
+        print(f"No project profile for {target}.", file=sys.stderr)
+        sys.exit(1)
+    repo = os.path.realpath(os.path.expanduser(entry["path"]))
+    out = _git(repo, "worktree", "list", "--porcelain").stdout
+    rows = []
+    for block in out.strip().split("\n\n"):
+        f = dict((line.split(" ", 1) + [""])[:2] for line in block.splitlines())
+        path = f.get("worktree", "")
+        if not path or os.path.realpath(path) == repo:
+            continue
+        branch = f.get("branch", "").removeprefix("refs/heads/") or "(detached)"
+        dirty = len([x for x in _git(path, "status", "--porcelain").stdout.splitlines() if x])
+        if _ref_exists(repo, f"refs/remotes/origin/{branch}"):
+            ahead = _git(path, "rev-list", "--count", f"origin/{branch}..HEAD").stdout.strip() or "?"
+            pushed = f"{ahead} unpushed"
+        else:
+            pushed = "never pushed"
+        last = _git(path, "log", "-1", "--format=%cr").stdout.strip()
+        rows.append((branch, f"{dirty} uncommitted", pushed, last, path))
+    if not rows:
+        print(f"{_project_name(entry)}: no worktrees")
+        return
+    print(f"{_project_name(entry)}: {len(rows)} worktree{'s' if len(rows) != 1 else ''}")
+    w = [max(len(r[i]) for r in rows) for i in range(4)]
+    for r in rows:
+        print("  " + "  ".join(r[i].ljust(w[i]) for i in range(4)) + "  " + r[4])
 
 
 # ── New session ─────────────────────────────────────────────────────
@@ -2392,7 +2885,7 @@ def _hop_session(match, dry_run=False, handoff=None, message=None):
 # ── Shell completion ────────────────────────────────────────────────
 
 CACHE_TTL = 600  # seconds before completion triggers a background refresh
-_SUBCOMMANDS = ['new', 'hop', 'tasks', 'connections', 'status', 'note', 'del', 'config', 'completion']
+_SUBCOMMANDS = ['new', 'hop', 'worktree', 'worktrees', 'tasks', 'connections', 'status', 'note', 'del', 'config', 'completion']
 
 
 def _cache_age(conn):
@@ -2581,11 +3074,26 @@ def main():
         for a in it:
             if a == '--from':
                 conn = next(it, None)
-            else:
+            elif a != '--json':
                 rest.append(a)
-        cmd_tasks(' '.join(rest) or None, conn)
+        cmd_tasks(' '.join(rest) or None, conn, as_json='--json' in args)
     elif cmd == 'connections':
         cmd_connections()
+    elif cmd == 'profile':
+        cmd_profile(args[1:])
+    elif cmd == 'worktree':
+        if args[1:2] == ['new']:
+            cmd_worktree_new(args[2:])
+        else:
+            print("Usage: csm worktree new TICKET[/N] [DIR]", file=sys.stderr)
+            sys.exit(1)
+    elif cmd == 'worktrees':
+        cmd_worktrees(args[1:])
+    elif cmd == 'ports':
+        if '--free' in args:
+            cmd_ports_free()
+        else:
+            cmd_ports(args[1:])
     elif cmd == 'completion':
         cmd_completion(args[1] if len(args) > 1 else None)
     elif cmd == '_complete':

@@ -212,6 +212,11 @@ somewhere else.
 
 Check it with `csm connections`.
 
+**Project profiles (optional):** the same `folders` entries can also carry
+`name`, `chat`, `notes`, `ports` and `git`, plus top-level `vault` and `me`.
+See `csm.json.example` and [docs/plans/project-profiles.md](docs/plans/project-profiles.md);
+check them with `csm profile --check`.
+
 ## 8. Shell completion (optional)
 
 `csm new SET-1<TAB>` completes ticket keys with their titles (needs step 7).

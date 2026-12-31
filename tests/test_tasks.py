@@ -233,6 +233,18 @@ class TestScopeList(_ConfigCase):
         self.assertEqual([t["key"] for t in got], ["PT-1"])
 
 
+class TestTasksHelp(_ConfigCase):
+    def test_help_prints_usage_and_never_searches(self):
+        import io
+        from contextlib import redirect_stdout
+        out = io.StringIO()
+        with mock.patch.object(ccs, "list_tasks") as lt, mock.patch.object(ccs.sys, "argv", ["csm", "tasks", "--help"]), \
+                redirect_stdout(out):
+            ccs.main()
+        lt.assert_not_called()
+        self.assertIn("Usage: csm tasks", out.getvalue())
+
+
 class TestSecretsAndFactory(_ConfigCase):
     def test_env_file_parsing(self):
         pathlib.Path(os.environ["CSM_ENV_FILE"]).write_text(

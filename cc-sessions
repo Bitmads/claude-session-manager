@@ -3384,6 +3384,10 @@ def main():
             sys.exit(1)
         cmd_attach(args[1], wait=int(os.environ.get('CSM_ATTACH_WAIT') or os.environ.get('CSM_WATCH_WAIT') or 180))
     elif cmd == 'tasks':
+        if '-h' in args or '--help' in args:
+            print("Usage: csm tasks [TEXT] [--from CONNECTION] [--json]   open tickets of this folder's "
+                  "project(s), or a search")
+            return
         conn, rest = None, []
         it = iter(args[1:])
         for a in it:

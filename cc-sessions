@@ -19,6 +19,10 @@ Usage:
     cc-sessions worktree new TICKET[/N] [DIR]  Make the git worktree for branch TICKET/N
                                              (outside every IDE project, .env files copied)
     cc-sessions worktrees [DIR]              List a project's worktrees and their unsaved work
+    cc-sessions hop --bg [--handoff F]       Start the next session in the background, then stop
+                                             this one (automatic hop; --mode sets its permission mode)
+    cc-sessions watch TICKET[/N]             Follow a hop chain in this terminal (claude attach,
+                                             re-attaches to each successor)
     cc-sessions completion zsh|bash          Print shell completion (csm new <TAB>)
     cc-sessions hop [TITLE|ID] [--handoff FILE] [--message TEXT] [--dry-run]
                                              Hop to next session version
@@ -2844,17 +2848,20 @@ def _find_hop_session(sessions, query=None, current_id=None, cwd=None):
     return None
 
 
-def cmd_hop(query=None, dry_run=False, handoff=None, message=None):
+def cmd_hop(query=None, dry_run=False, handoff=None, message=None, background=False, mode="auto"):
     match = _find_hop_session(scan_transcripts(), query,
                               os.environ.get('CLAUDE_CODE_SESSION_ID'), os.getcwd())
     if not match:
         print(f"No session found{' matching ' + repr(query) if query else ' for ' + os.getcwd()}", file=sys.stderr)
         sys.exit(1)
-    _hop_session(match, dry_run, handoff, message)
+    _hop_session(match, dry_run, handoff, message, background, mode)
 
 
-def _hop_session(match, dry_run=False, handoff=None, message=None):
-    """Start (or, with dry_run, print the command for) the continuation of a session."""
+def _hop_session(match, dry_run=False, handoff=None, message=None, background=False, mode="auto"):
+    """Start (or, with dry_run, print the command for) the continuation of a session.
+    background: start it as a Claude Code background session (`claude --bg`), then stop the
+    session that hops (when it is this one), so a chain of sessions runs without a person;
+    `csm watch TICKET` follows the chain in a terminal."""
     title = match.get('title') or 'Untitled'
     new_title = _bump_version(title)
     transcript = match.get('transcript', '')
@@ -2866,6 +2873,20 @@ def _hop_session(match, dry_run=False, handoff=None, message=None):
             sys.exit(1)
     prompt = _hop_prompt(_strip_wrapping_quotes(title), match.get('session_id', ''),
                          transcript, handoff, message)
+    if background:
+        cwd = match.get('cwd') or os.getcwd()
+        r = subprocess.run(['claude', '--bg', '-n', new_title, '--permission-mode', mode, prompt],
+                           cwd=cwd, capture_output=True, text=True)
+        if r.returncode != 0:
+            print(f"csm: could not start {new_title}: {(r.stderr or r.stdout).strip()}", file=sys.stderr)
+            sys.exit(1)
+        print(r.stdout.strip().splitlines()[0] if r.stdout.strip() else f"started {new_title}")
+        me = os.environ.get('CLAUDE_CODE_SESSION_ID') or ''
+        if me and me == match.get('session_id'):
+            print(f"stopping this session ({me[:8]}); `csm watch` follows the chain")
+            sys.stdout.flush()
+            subprocess.run(['claude', 'stop', me[:8]])
+        return
     if dry_run:
         clean = _strip_wrapping_quotes(title)
         self_path = os.path.abspath(__file__)
@@ -2882,10 +2903,62 @@ def _hop_session(match, dry_run=False, handoff=None, message=None):
         os.execvp('claude', ['claude', '-n', new_title, prompt])
 
 
+def _agents():
+    r = subprocess.run(['claude', 'agents', '--json', '--all'], capture_output=True, text=True)
+    try:
+        return json.loads(r.stdout) if r.returncode == 0 else []
+    except ValueError:
+        return []
+
+
+def _chain_head(agents, prefix):
+    """The live session with the highest session number whose name starts with prefix
+    ("SET-7" or "SET-7/2"), or None."""
+    live = []
+    for a in agents:
+        name = a.get('name') or ''
+        if not (name == prefix or name.startswith(prefix + '/') or name.startswith(prefix + '.')
+                or name.startswith(prefix + ':')):
+            continue
+        if a.get('state') == 'stopped' or not a.get('status'):
+            continue
+        g = _parse_title(name) or {}
+        try:
+            key = (int(g.get('phase') or 0), int(g.get('session') or 0))
+        except ValueError:
+            key = (0, 0)
+        live.append((key, a))
+    return max(live, key=lambda x: x[0])[1] if live else None
+
+
+def cmd_watch(prefix, wait=180):
+    """csm watch TICKET[/N]: attach this terminal to the newest live session of the chain; when
+    it hops (stops itself), attach to its successor; ends when no successor shows up."""
+    seen = set()
+    while True:
+        head, deadline = None, time.time() + wait
+        while time.time() < deadline:
+            head = _chain_head(_agents(), prefix)
+            if head and head['id'] not in seen:
+                break
+            head = None
+            time.sleep(3)
+        if not head:
+            print(f"csm watch: no new session of {prefix} within {wait}s; done.")
+            return
+        seen.add(head['id'])
+        print(f"→ attaching {head.get('name')} ({head['id']})", file=sys.stderr)
+        subprocess.run(['claude', 'attach', head['id']])
+        again = _chain_head(_agents(), prefix)
+        if again and again['id'] == head['id']:
+            print(f"csm watch: you left {head.get('name')}; it keeps running (claude attach {head['id']}).")
+            return
+
+
 # ── Shell completion ────────────────────────────────────────────────
 
 CACHE_TTL = 600  # seconds before completion triggers a background refresh
-_SUBCOMMANDS = ['new', 'hop', 'worktree', 'worktrees', 'tasks', 'connections', 'status', 'note', 'del', 'config', 'completion']
+_SUBCOMMANDS = ['new', 'hop', 'watch', 'worktree', 'worktrees', 'tasks', 'connections', 'status', 'note', 'del', 'config', 'completion']
 
 
 def _cache_age(conn):
@@ -3053,7 +3126,7 @@ def main():
             sys.exit(1)
         cmd_del(' '.join(args[1:]))
     elif cmd == 'hop':
-        dry, handoff, message, rest = False, None, None, []
+        dry, handoff, message, rest, bg, mode = False, None, None, [], False, 'auto'
         it = iter(args[1:])
         for a in it:
             if a == '--dry-run':
@@ -3065,9 +3138,19 @@ def main():
                     sys.exit(1)
             elif a == '--message':
                 message = (next(it, None) or '').strip() or None
+            elif a == '--bg':
+                bg = True
+            elif a == '--mode':
+                mode = next(it, None) or 'auto'
             else:
                 rest.append(a)
-        cmd_hop(' '.join(rest) if rest else None, dry_run=dry, handoff=handoff, message=message)
+        cmd_hop(' '.join(rest) if rest else None, dry_run=dry, handoff=handoff, message=message,
+                background=bg, mode=mode)
+    elif cmd == 'watch':
+        if len(args) < 2:
+            print("Usage: csm watch TICKET[/N]", file=sys.stderr)
+            sys.exit(1)
+        cmd_watch(args[1])
     elif cmd == 'tasks':
         conn, rest = None, []
         it = iter(args[1:])

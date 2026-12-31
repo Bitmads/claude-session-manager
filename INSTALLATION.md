@@ -209,6 +209,10 @@ somewhere else.
 - `folders`: which connection, and which project (`scope`: Linear team key or
   YouTrack project code) the folder uses. The longest matching path wins. This
   drives `csm tasks` and is the fallback when a prefix isn't listed.
+  A folder that mixes several projects (e.g. a notes folder with tickets of
+  many small projects) takes a list: `"scope": ["LAB", "PT", "CLA"]`; the task
+  picker then shows the open tickets of all of them, newest first. A ticket key
+  always routes by its prefix, from any folder.
 
 Check it with `csm connections`.
 

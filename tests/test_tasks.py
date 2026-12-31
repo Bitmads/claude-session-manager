@@ -203,6 +203,36 @@ class TestRouting(_ConfigCase):
         self.assertEqual(ccs.route("ZZZ-1", "/dev/settlemate/api"), ("lin", "SET"))
 
 
+class TestScopeList(_ConfigCase):
+    """One folder can cover several tracker projects (a vault with LAB, PT, ... tickets)."""
+
+    class Src:
+        kind = "fake"
+        data = {"LAB": [{"key": "LAB-2", "title": "b", "updated": "2026-12-30"}],
+                "PT": [{"key": "PT-1", "title": "a", "updated": "2026-12-31"}]}
+
+        def recent(self, limit, scope):
+            return list(self.data.get(scope, []))
+
+        def search(self, text, limit, scope):
+            return [t for t in self.data.get(scope, []) if text in t["title"]]
+
+    def test_recent_merges_every_project_newest_first(self):
+        with mock.patch.object(ccs, "make_source", return_value=self.Src()):
+            got = ccs.list_tasks("yt", ["LAB", "PT"], None, 10)
+        self.assertEqual([t["key"] for t in got], ["PT-1", "LAB-2"])
+
+    def test_search_merges_too_and_keeps_the_limit(self):
+        with mock.patch.object(ccs, "make_source", return_value=self.Src()):
+            got = ccs.list_tasks("yt", ["LAB", "PT"], "b", 1)
+        self.assertEqual([t["key"] for t in got], ["LAB-2"])
+
+    def test_single_scope_still_works(self):
+        with mock.patch.object(ccs, "make_source", return_value=self.Src()):
+            got = ccs.list_tasks("yt", "PT", None, 10)
+        self.assertEqual([t["key"] for t in got], ["PT-1"])
+
+
 class TestSecretsAndFactory(_ConfigCase):
     def test_env_file_parsing(self):
         pathlib.Path(os.environ["CSM_ENV_FILE"]).write_text(

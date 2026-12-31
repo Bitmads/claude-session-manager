@@ -212,6 +212,10 @@ class TestCheck(_ProfileCase):
         self.assertIn("must be 40 to 49", self.problems_with(
             lambda c: c["folders"][0]["ports"]["extra"].update(jaeger=50)))
 
+    def test_scope_is_a_code_or_a_list(self):
+        self.assertEqual(self.problems_with(lambda c: c["folders"][0].update(scope=["SET", "LAB"])), "")
+        self.assertIn("scope must be", self.problems_with(lambda c: c["folders"][0].update(scope=7)))
+
     def test_references(self):
         self.assertIn("connection 'nope' does not exist", self.problems_with(
             lambda c: c["folders"][0].update(connection="nope")))

@@ -1562,7 +1562,8 @@ def _task_pick_loop(stdscr, conn, scope, sessions):
     stdscr.timeout(150)
     ts = {'lock': threading.Lock(), 'query': '', 'query_at': 0.0, 'status': '', 'hits': {},
           'tasks': {t['key']: t for t in _cache_get(conn)
-                    if not scope or t.get('project', '').upper() == scope.upper()}}
+                    if _scopes(scope) == [None]
+                    or t.get('project', '').upper() in [x.upper() for x in _scopes(scope)]}}
     stop_evt = threading.Event()
     threading.Thread(target=_task_worker, args=(ts, conn, scope, stop_evt), daemon=True).start()
     query, cursor, scroll = '', 0, 0
@@ -1584,7 +1585,7 @@ def _task_pick_loop(stdscr, conn, scope, sessions):
                 scroll = cursor - list_h + 1
 
             stdscr.erase()
-            head = f" New session from {conn}{' / ' + scope if scope else ''}"
+            head = f" New session from {conn}{' / ' + ', '.join(x for x in _scopes(scope) if x) if scope else ''}"
             keys = "Enter: start  Tab: edit title  Esc: back "
             try:
                 stdscr.addstr(0, 0, ' ' * (max_x - 1), curses.color_pair(_CP_BAR))
@@ -2121,19 +2122,36 @@ def fetch_task(key, conn):
     return t
 
 
+def _scopes(scope):
+    """A folder's scope as a list: one project code, several (a folder that mixes tracker
+    projects, e.g. a notes vault with LAB, PT, ... tickets), or [None] for all projects."""
+    if isinstance(scope, (list, tuple)):
+        return [s for s in scope if s] or [None]
+    return [scope or None]
+
+
 def list_tasks(conn, scope=None, text=None, limit=20):
     src = make_source(conn)
     method = 'search' if text else 'recent'
     fn = getattr(src, method, None)
     if not callable(fn):
         raise TaskSourceError(f"connection {conn!r} ({type(src).kind}) does not support {method}")
+    tasks = []
     try:
-        tasks = fn(text, limit, scope) if text else fn(limit, scope)
+        for sc in _scopes(scope):  # several projects: ask each, then merge newest first
+            tasks += (fn(text, limit, sc) if text else fn(limit, sc)) or []
     except TaskSourceError:
         raise
     except Exception as e:
         raise TaskSourceError(f"{conn}: {e}")
-    tasks = [_norm_task(t) for t in tasks or []]
+    if len(_scopes(scope)) > 1:
+        seen, merged = set(), []
+        for t in sorted(tasks, key=lambda t: str(t.get('updated') or ''), reverse=True):
+            if t.get('key') not in seen:
+                seen.add(t.get('key'))
+                merged.append(t)
+        tasks = merged[:limit]
+    tasks = [_norm_task(t) for t in tasks]
     _cache_put(conn, tasks)
     return tasks
 
@@ -2322,6 +2340,9 @@ def check_profiles():
         names[name] = i
         if e.get("connection") and e["connection"] not in conns:
             problems.append(f"{where}: connection {e['connection']!r} does not exist")
+        sc = e.get("scope")
+        if sc is not None and not (isinstance(sc, str) or (isinstance(sc, list) and all(isinstance(x, str) for x in sc))):
+            problems.append(f"{where}: scope must be a project code or a list of them")
         chat = e.get("chat")
         if chat is not None:
             if not isinstance(chat, dict) or chat.get("connection") not in conns:

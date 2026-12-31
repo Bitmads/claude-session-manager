@@ -62,19 +62,21 @@ Sleep 1.3s
 Shift+Tab
 Sleep 1s
 
-# Toggle a task's status (open → wip → done → blocked): Alt+S
-Alt+s
-Sleep 1.3s
-Alt+s
-Sleep 1.3s
-
 # Rename the selected session inline: Alt+R
+# (before the status: the status belongs to the task name, which includes the title)
 Alt+r
 Sleep 800ms
 Type " (now with split payments)"
 Sleep 600ms
 Enter
 Sleep 1.5s
+
+# Toggle a task's status (open → wip → done → blocked): Alt+S
+# (capital S: VHS reads a bare "s" as seconds; csm ignores Shift on Alt keys)
+Alt+S
+Sleep 1.3s
+Alt+S
+Sleep 1.3s
 
 # Alt+U updates the list now (it also follows changes by itself)
 Alt+u

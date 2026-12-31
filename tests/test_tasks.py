@@ -250,14 +250,15 @@ class TestNew(_ConfigCase):
         pathlib.Path(os.environ["CSM_ENV_FILE"]).write_text("CSM_TEST_LINEAR=lin\n")
         src = ccs.make_source("lin")
         src.http = FakeHttp([{"data": {"issue": node}}])
-        with mock.patch.object(ccs.os, "execvp") as ex:
+        with mock.patch.object(ccs.os, "execvp") as ex, mock.patch.dict(os.environ, {"CSM_FOREGROUND": "1"}):
             ccs.cmd_new("SET-1234/2")
         ex.assert_called_once_with("claude", ["claude", "-n", f"SET-1234/2.001: {long_title.strip()}"])
         cached = ccs._cache_get("lin")
         self.assertEqual(cached[0]["title"], long_title)
 
     def test_new_with_title_makes_no_network_call(self):
-        with mock.patch.object(ccs, "fetch_task") as ft, mock.patch.object(ccs.os, "execvp") as ex:
+        with mock.patch.object(ccs, "fetch_task") as ft, mock.patch.object(ccs.os, "execvp") as ex, \
+                mock.patch.dict(os.environ, {"CSM_FOREGROUND": "1"}):
             ccs.cmd_new("SET-1 My own title")
         ft.assert_not_called()
         ex.assert_called_once_with("claude", ["claude", "-n", "SET-1/1.001: My own title"])
@@ -265,7 +266,8 @@ class TestNew(_ConfigCase):
     def test_new_not_found_exits_without_session(self):
         pathlib.Path(os.environ["CSM_ENV_FILE"]).write_text("CSM_TEST_LINEAR=lin\n")
         ccs.make_source("lin").http = FakeHttp([{"errors": [{"message": "Entity not found"}]}])
-        with mock.patch.object(ccs.os, "execvp") as ex, self.assertRaises(SystemExit):
+        with mock.patch.object(ccs.os, "execvp") as ex, mock.patch.dict(os.environ, {"CSM_FOREGROUND": "1"}), \
+                self.assertRaises(SystemExit):
             ccs.cmd_new("SET-999999")
         ex.assert_not_called()
 

@@ -40,6 +40,8 @@ class AutoHop(unittest.TestCase):
         os.environ["PATH"] = f"{bin_dir}:{os.environ['PATH']}"
         os.environ["FAKE_LOG"] = str(self.log)
         os.environ["CLAUDE_CODE_SESSION_ID"] = "abcdef12-0000-0000-0000-000000000000"
+        ccs.HOP_PENDING_DIR = str(t / "hop-pending")
+        ccs.GRIND_DIR = str(t / "grind")
         self.match = {"title": "SET-7/2.003: Saves", "session_id": "abcdef12-0000-0000-0000-000000000000",
                       "transcript": "/x/abcdef12.jsonl", "cwd": str(t)}
 
@@ -82,6 +84,9 @@ class AutoHop(unittest.TestCase):
         self.assertEqual(proc.wait(timeout=5), -signal.SIGTERM)
         self.assertNotIn("stop abcdef12", calls)
         self.assertIn("csm watch SET-7", out)
+        # the tab's shell (the claude process's parent) gets a marker: its zsh hook runs csm watch
+        marker = pathlib.Path(ccs.HOP_PENDING_DIR, str(os.getpid()))
+        self.assertEqual(marker.read_text().strip(), "SET-7")
 
     def test_hop_prompt_starts_with_a_visible_hop_line(self):
         _, calls = self.run_hop()
@@ -100,6 +105,30 @@ class AutoHop(unittest.TestCase):
         calls = self.log.read_text().splitlines()
         self.assertEqual(calls[0], "--bg -n SET-9/1.001: Long job --permission-mode auto Do the long job")
         self.assertEqual(watched, ["SET-9/1"])
+
+    def test_new_session_starts_in_background_and_is_watched(self):
+        watched = []
+        orig = ccs.cmd_watch
+        ccs.cmd_watch = lambda prefix, wait=180: watched.append(prefix)
+        try:
+            out = io.StringIO()
+            with redirect_stdout(out), redirect_stderr(out):
+                ccs._start_new("SET-9/2.001: New thing")
+        finally:
+            ccs.cmd_watch = orig
+        self.assertEqual(self.log.read_text().splitlines()[0], "--bg -n SET-9/2.001: New thing --permission-mode auto")
+        self.assertEqual(watched, ["SET-9/2"])
+
+    def test_new_session_in_foreground_when_asked(self):
+        seen = []
+        orig = ccs.os.execvp
+        ccs.os.execvp = lambda f, a: seen.append(a)
+        try:
+            with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                ccs._start_new("SET-9/2.001: New thing", foreground=True)
+        finally:
+            ccs.os.execvp = orig
+        self.assertEqual(seen, [["claude", "-n", "SET-9/2.001: New thing"]])
 
     def test_mode_is_passed_through(self):
         self.agents([])

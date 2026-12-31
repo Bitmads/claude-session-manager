@@ -267,6 +267,32 @@ claude plugin validate mods/hop-prompt
 claude plugin test mods/hop-prompt
 ```
 
+## 10. Automatic hops in every terminal tab (optional)
+
+`csm new` starts sessions as Claude Code background sessions and watches them
+in the tab (`csm watch`), so a hop (`csm hop --bg`) continues in the same tab.
+For tabs where you ran plain `claude`, add this to `~/.zshrc`: when a hop ends
+the session in a tab, the tab follows the chain by itself.
+
+```zsh
+_csm_hop_follow() {
+  local f=~/.claude/csm/hop-pending/$$
+  [[ -f $f ]] || return 0
+  local t=$(<$f)
+  rm -f -- $f
+  python3 /path/to/cc-sessions watch "$t"
+}
+autoload -Uz add-zsh-hook && add-zsh-hook precmd _csm_hop_follow
+```
+
+Grind chains (`csm run "TICKET/N.S: Title" "prompt"`) also hop after every
+finished round (a new Timeline line in `changelog/tasks/<TICKET>-*.md`) through
+the Stop hook below (limit: 30 hops per chain):
+
+```json
+{"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "python3 /path/to/cc-sessions round-check", "timeout": 10}]}]}}
+```
+
 ## Verify
 
 ```bash

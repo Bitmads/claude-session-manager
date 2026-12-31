@@ -211,6 +211,41 @@ Text after `/hop` is passed to the next session unchanged as `--message`:
 `/hop start with the failing test, don't deploy` ends up in the new session's
 first message.
 
+### Pipeline (one background session per stage)
+
+```bash
+csm worktree new SET-123 && cd <the printed folder>   # optional: work on branch SET-123/N
+csm pipeline start SET-123 "Add saved searches to the API"
+csm pipeline status SET-123      # stages, verdicts, current session (no ticket: all of this repo)
+csm watch SET-123                # follow the stage sessions in a terminal
+```
+
+`start` makes the state folder `~/.claude/csm/pipelines/<repo>/<TICKET>/`
+(`state.json`, `goal.md`, one report and one prompt file per stage) and starts
+the first stage as a background session named `SET-123/2.001: Add saved searches to the API [plan]`
+(N comes from the branch `SET-123/N`, else 1). The stages are:
+
+```
+plan -> plan-check -> develop -> review -> qa -> handoff
+          | redo        ^          | redo   | redo
+          v             +----------+--------+
+         plan
+```
+
+Each stage session writes its report (first line `VERDICT: done|redo|blocked`,
+plus the headings its stage requires), then runs `csm pipeline next` as its last
+action. `next` decides only from files: the report must exist, start with a valid
+verdict and contain the required headings, or the stage counts as blocked. It then
+starts the next stage (session number + 1, stage name in brackets) and ends the
+current session. A blocked stage, a bad report or a guard (3 plan rounds, 3 develop
+rounds, 12 stage sessions; see `PIPELINE` in `csm_pipeline.py`) stops the chain:
+`STOPPED.md` in the state folder says why, `notify-send` pops a notice when
+available, and the last session keeps running so you can `claude attach` to it.
+
+The stage prompts live in `pipeline/stages/<stage>.md` (plus `_common.md`, added to
+every stage) and use `{placeholders}` such as `{goal}`, `{report_path}`,
+`{previous_reports}` and `{feedback}`.
+
 ### Task status
 
 ```bash
@@ -329,6 +364,7 @@ The bottom panel (toggle with Ctrl+D) shows for the selected session:
 ~/.claude/task-index.jsonl       → hook event log
 ~/.claude/trash/*.jsonl          → trashed session transcripts
 ~/.claude/skills/hop/SKILL.md    → /hop skill for Claude Code
+~/.claude/csm/pipelines/<repo>/<TICKET>/ → pipeline state, stage reports and prompts
 ```
 
 ## Roadmap

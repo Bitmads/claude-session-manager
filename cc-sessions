@@ -24,6 +24,12 @@ Usage:
     cc-sessions watch TICKET[/N]             Follow a hop chain in this terminal (claude attach,
                                              re-attaches to each successor)
     cc-sessions run "T/N.S: Title" [prompt]  Start a background session and watch its chain here
+                                             (a grind chain: every finished round hops)
+    cc-sessions pipeline start TICKET "goal" Run plan, plan-check, develop, review, qa, handoff,
+                                             each stage in a fresh background session
+    cc-sessions pipeline status [TICKET]     Show the stages and verdicts
+    (csm new starts sessions the same way: background + watch, so hops stay in the tab;
+     csm new --fg or "sessions": {"background": false} = plain claude in the terminal)
     cc-sessions completion zsh|bash          Print shell completion (csm new <TAB>)
     cc-sessions hop [TITLE|ID] [--handoff FILE] [--message TEXT] [--dry-run]
                                              Hop to next session version
@@ -44,6 +50,13 @@ from datetime import datetime, timezone
 CLAUDE_DIR = pathlib.Path.home() / ".claude"
 PROJECTS_DIR = CLAUDE_DIR / "projects"
 INDEX_FILE = CLAUDE_DIR / "task-index.jsonl"
+# A hop that ends a terminal session leaves <shell pid> here with the chain's ticket; the
+# shell's prompt hook (zsh precmd, see INSTALLATION.md) then runs `csm watch` in that tab.
+HOP_PENDING_DIR = str(CLAUDE_DIR / "csm" / "hop-pending")
+# Grind chains (csm run): <short session id>.json marks a session whose finished rounds
+# (a new Timeline line in its task log) make it hop; the marker moves to each successor.
+GRIND_DIR = str(CLAUDE_DIR / "csm" / "grind")
+MAX_GRIND_HOPS = 30
 NOTES_DIR = CLAUDE_DIR / "task-notes"
 TRASH_DIR = CLAUDE_DIR / "trash"
 
@@ -2661,9 +2674,24 @@ def cmd_new(text):
     _start_new(_new_session_title(ticket, phase, session, title))
 
 
-def _start_new(full_title):
+def _start_new(full_title, foreground=None):
+    """Start a session. Default: a Claude Code background session that this terminal then
+    watches (csm watch), so its hops continue in the same tab; foreground (csm new --fg, or
+    "sessions": {"background": false} in csm.json): plain `claude -n` in this terminal."""
     print(f"→ {full_title}", file=sys.stderr)
-    os.execvp('claude', ['claude', '-n', full_title])
+    if foreground is None:
+        foreground = os.environ.get('CSM_FOREGROUND') == '1' or \
+            (_load_config().get("sessions") or {}).get("background") is False
+    if foreground:
+        os.execvp('claude', ['claude', '-n', full_title])
+        return
+    r = subprocess.run(['claude', '--bg', '-n', full_title, '--permission-mode', 'auto'],
+                       capture_output=True, text=True)
+    if r.returncode != 0:
+        print(f"csm: could not start {full_title}: {(r.stderr or r.stdout).strip()}", file=sys.stderr)
+        sys.exit(1)
+    g = _parse_title(full_title) or {}
+    cmd_watch(f"{g['ticket']}/{g['phase']}" if g.get('ticket') and g.get('phase') else full_title.split(':')[0])
 
 
 def cmd_new_pick():
@@ -2885,8 +2913,12 @@ def _hop_session(match, dry_run=False, handoff=None, message=None, background=Fa
         if r.returncode != 0:
             print(f"csm: could not start {new_title}: {(r.stderr or r.stdout).strip()}", file=sys.stderr)
             sys.exit(1)
-        print(r.stdout.strip().splitlines()[0] if r.stdout.strip() else f"started {new_title}")
+        first = r.stdout.strip().splitlines()[0] if r.stdout.strip() else f"started {new_title}"
+        print(first)
         me = os.environ.get('CLAUDE_CODE_SESSION_ID') or ''
+        new_short = re.search(r'backgrounded · (\w+)', first)
+        if me and new_short:
+            _pass_grind(me[:8], new_short.group(1))
         if me and me == match.get('session_id'):
             _end_session(me, (_parse_title(new_title) or {}).get('ticket') or new_key)
         return
@@ -2915,8 +2947,13 @@ def _end_session(session_id, ticket):
         sys.stdout.flush()
         subprocess.run(['claude', 'stop', me['id']])
     elif me and me.get('pid'):
+        shell = subprocess.run(['ps', '-o', 'ppid=', '-p', str(me['pid'])],
+                               capture_output=True, text=True).stdout.strip()
+        if shell.isdigit():
+            os.makedirs(HOP_PENDING_DIR, exist_ok=True)
+            pathlib.Path(HOP_PENDING_DIR, shell).write_text(ticket + "\n")
         print(f"ending this session (pid {me['pid']}); it continues in the background. "
-              f"In this tab: csm watch {ticket}")
+              f"In this tab: csm watch {ticket} (runs by itself with the zsh hook)")
         sys.stdout.flush()
         os.kill(int(me['pid']), signal.SIGTERM)
     else:
@@ -2936,8 +2973,70 @@ def cmd_run(args):
         print(f"csm: could not start {title}: {(r.stderr or r.stdout).strip()}", file=sys.stderr)
         sys.exit(1)
     g = _parse_title(title) or {}
+    short = re.search(r'backgrounded · (\w+)', r.stdout)
+    if short and g.get('ticket'):
+        _mark_grind(short.group(1), g['ticket'], os.getcwd())
     prefix = f"{g['ticket']}/{g['phase']}" if g.get('ticket') and g.get('phase') else title.split(':')[0]
     cmd_watch(prefix)
+
+
+def _mark_grind(short_id, ticket, cwd, hops=0):
+    """Mark a grind-chain session; the Timeline count now is the baseline, so a round the
+    session finishes before its first stop still counts."""
+    os.makedirs(GRIND_DIR, exist_ok=True)
+    pathlib.Path(GRIND_DIR, f"{short_id}.json").write_text(json.dumps(
+        {"ticket": ticket, "cwd": cwd, "hops": hops, "timeline": _timeline_count(cwd, ticket)}))
+
+
+def _pass_grind(old_short, new_short):
+    """Hand a grind marker to the successor session (one more hop)."""
+    f = pathlib.Path(GRIND_DIR, f"{old_short}.json")
+    if not f.is_file():
+        return
+    m = json.loads(f.read_text())
+    _mark_grind(new_short, m.get("ticket", ""), m.get("cwd", ""), int(m.get("hops") or 0) + 1)
+    f.unlink()
+
+
+def _timeline_count(cwd, ticket):
+    """Timeline lines in the ticket's task log (changelog/tasks/<TICKET>-*.md), or None."""
+    top = _git(cwd, "rev-parse", "--show-toplevel").stdout.strip() or cwd
+    logs = sorted(pathlib.Path(top, "changelog", "tasks").glob(f"{ticket}-*.md")) + \
+        sorted(pathlib.Path(top, "changelog", "tasks").glob(f"{ticket}.md"))
+    if not logs:
+        return None
+    count, inside = 0, False
+    for line in logs[0].read_text().splitlines():
+        if line.startswith("## "):
+            inside = line.strip() == "## Timeline"
+        elif inside and line.startswith("- 2"):
+            count += 1
+    return count
+
+
+def round_check(payload):
+    """Stop hook for grind chains: when the task log got a new Timeline line (a finished
+    round) and no subagent runs, ask the session to hop; stop the chain at MAX_GRIND_HOPS."""
+    sid = (payload.get("session_id") or "")[:8]
+    f = pathlib.Path(GRIND_DIR, f"{sid}.json")
+    if not sid or not f.is_file() or payload.get("background_tasks"):
+        return
+    m = json.loads(f.read_text())
+    now = _timeline_count(payload.get("cwd") or m.get("cwd") or os.getcwd(), m.get("ticket", ""))
+    if now is None:
+        return
+    before, m["timeline"] = m.get("timeline"), now
+    f.write_text(json.dumps(m))
+    if now <= (before if before is not None else 0):
+        return
+    if int(m.get("hops") or 0) >= MAX_GRIND_HOPS:
+        reason = (f"Round finished, but this chain reached its hop limit ({MAX_GRIND_HOPS}). Do not hop: "
+                  "stop here and tell the user in one line what is done and what is left.")
+    else:
+        reason = ("Round finished (a new Timeline line in the task log). This is a grind chain: run the hop "
+                  "skill now (Skill tool, skill \"hop\"); it updates the docs, writes the handoff and "
+                  "continues in a new session by itself.")
+    print(json.dumps({"decision": "block", "reason": reason}))
 
 
 def _agents():
@@ -2995,7 +3094,7 @@ def cmd_watch(prefix, wait=180):
 # ── Shell completion ────────────────────────────────────────────────
 
 CACHE_TTL = 600  # seconds before completion triggers a background refresh
-_SUBCOMMANDS = ['new', 'hop', 'run', 'watch', 'worktree', 'worktrees', 'tasks', 'connections', 'status', 'note', 'del', 'config', 'completion']
+_SUBCOMMANDS = ['new', 'hop', 'run', 'watch', 'pipeline', 'worktree', 'worktrees', 'tasks', 'connections', 'status', 'note', 'del', 'config', 'completion']
 
 
 def _cache_age(conn):
@@ -3153,6 +3252,9 @@ def main():
     elif cmd == 'hook':
         cmd_hook()
     elif cmd == 'new':
+        if '--fg' in args:
+            os.environ['CSM_FOREGROUND'] = '1'
+            args = [a for a in args if a != '--fg']
         if len(args) < 2:
             cmd_new_pick()
         else:
@@ -3183,13 +3285,33 @@ def main():
                 rest.append(a)
         cmd_hop(' '.join(rest) if rest else None, dry_run=dry, handoff=handoff, message=message,
                 background=bg, mode=mode)
+    elif cmd == 'pipeline':
+        sys.path.insert(0, str(SCRIPT_DIR))
+        import csm_pipeline
+        csm_pipeline.ccs = sys.modules[__name__]
+        sub, rest = (args[1:2] or [''])[0], args[2:]
+        if sub == 'start' and len(rest) >= 2:
+            csm_pipeline.start(rest[0], ' '.join(rest[1:]), os.getcwd())
+        elif sub == 'next':
+            state = rest[rest.index('--state') + 1] if '--state' in rest[:-1] else None
+            csm_pipeline.next(os.environ.get('CLAUDE_CODE_SESSION_ID') or '', state)
+        elif sub == 'status':
+            csm_pipeline.status(rest[0] if rest else None, os.getcwd())
+        else:
+            print('Usage: csm pipeline start TICKET "goal" | next [--state DIR] | status [TICKET]', file=sys.stderr)
+            sys.exit(1)
+    elif cmd == 'round-check':
+        try:
+            round_check(json.loads(sys.stdin.read() or '{}'))
+        except Exception as e:  # a hook must never break the session
+            print(f"csm round-check: {e}", file=sys.stderr)
     elif cmd == 'run':
         cmd_run(args[1:])
     elif cmd == 'watch':
         if len(args) < 2:
             print("Usage: csm watch TICKET[/N]", file=sys.stderr)
             sys.exit(1)
-        cmd_watch(args[1])
+        cmd_watch(args[1], wait=int(os.environ.get('CSM_WATCH_WAIT') or 180))
     elif cmd == 'tasks':
         conn, rest = None, []
         it = iter(args[1:])

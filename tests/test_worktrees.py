@@ -126,6 +126,57 @@ class WorktreeCase(unittest.TestCase):
         self.assertIn("SET-12/1", out)
         self.assertIn("1 uncommitted", out)
 
+    def wt(self, spec="SET-12"):
+        self.run_cmd(ccs.cmd_worktree_new, [spec, str(self.repo)])
+        return self.root / "app" / "SET-12" / "1"
+
+    def branches(self):
+        return git(self.repo, "branch", "--list", "SET-12/*")
+
+    def test_remove_clean_worktree_and_its_branch(self):
+        wt = self.wt()
+        (wt / "node_modules").mkdir()  # git-ignored files go with the folder
+        code, out = self.run_cmd(ccs.cmd_worktree_remove, ["SET-12/1", str(self.repo)])
+        self.assertEqual(code, 0, out)
+        self.assertFalse(wt.exists())
+        self.assertEqual(self.branches(), "")
+        self.assertFalse((self.root / "app").exists())
+
+    def test_remove_refuses_uncommitted_files_and_names_them(self):
+        wt = self.wt()
+        (wt / "work.txt").write_text("x\n")
+        code, out = self.run_cmd(ccs.cmd_worktree_remove, ["SET-12/1", str(self.repo)])
+        self.assertEqual(code, 1)
+        self.assertIn("work.txt", out)
+        self.assertTrue(wt.exists())
+
+    def test_discard_drops_uncommitted_files_but_keeps_the_commit_check(self):
+        wt = self.wt()
+        (wt / "work.txt").write_text("x\n")
+        code, out = self.run_cmd(ccs.cmd_worktree_remove, ["SET-12/1", str(self.repo), "--discard"])
+        self.assertEqual(code, 0, out)
+        self.assertFalse(wt.exists())
+
+    def test_remove_refuses_commits_that_exist_only_on_the_branch(self):
+        wt = self.wt()
+        (wt / "f.txt").write_text("x\n")
+        git(wt, "add", "f.txt")
+        git(wt, "commit", "-q", "-m", "only here")
+        code, out = self.run_cmd(ccs.cmd_worktree_remove, ["SET-12/1", str(self.repo), "--discard"])
+        self.assertEqual(code, 1)
+        self.assertIn("1 commit", out)
+        self.assertIn("SET-12/1", self.branches())
+
+    def test_remove_allows_commits_that_are_pushed(self):
+        wt = self.wt()
+        (wt / "f.txt").write_text("x\n")
+        git(wt, "add", "f.txt")
+        git(wt, "commit", "-q", "-m", "pushed")
+        git(wt, "push", "-q", "origin", "SET-12/1")
+        code, out = self.run_cmd(ccs.cmd_worktree_remove, ["SET-12/1", str(self.repo)])
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.branches(), "")
+
     def test_main_checkout_is_not_a_worktree(self):
         self.assertIsNone(ccs.worktree_info(str(self.repo)))
 

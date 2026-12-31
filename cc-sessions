@@ -19,6 +19,8 @@ Usage:
     cc-sessions worktree new TICKET[/N] [DIR]  Make the git worktree for branch TICKET/N
                                              (outside every IDE project, .env files copied)
     cc-sessions worktrees [DIR]              List a project's worktrees and their unsaved work
+    cc-sessions worktree remove TICKET/N [DIR] [--discard]
+                                             Remove a worktree and its branch when no work is lost
     cc-sessions hop --bg [--handoff F]       Start the next session in the background, then stop
                                              this one (automatic hop; --mode sets its permission mode)
     cc-sessions watch TICKET[/N]             Follow a hop chain in this terminal (claude attach,
@@ -2589,6 +2591,54 @@ def cmd_worktree_new(args):
     print(f"Start:    cd {shlex.quote(str(path))} && csm new {ticket}/{ns}")
 
 
+def cmd_worktree_remove(args):
+    """csm worktree remove TICKET/N [DIR] [--discard]: remove the worktree folder and its branch,
+    but only when no work is lost: no uncommitted files (--discard drops them) and no commits
+    that exist only on that branch (pushed or merged commits are fine; this check has no override)."""
+    rest = [a for a in args if not a.startswith('--')]
+    m = re.match(r'^([A-Za-z][A-Za-z0-9]*-\d+)/(\d+)$', rest[0].strip()) if rest else None
+    if not m:
+        print("Usage: csm worktree remove TICKET/N [DIR] [--discard]", file=sys.stderr)
+        sys.exit(1)
+    target = os.path.abspath(os.path.expanduser(rest[1])) if len(rest) > 1 else os.getcwd()
+    entry = folder_for(target)
+    if not entry:
+        print(f"No project profile for {target}.", file=sys.stderr)
+        sys.exit(1)
+    repo = os.path.realpath(os.path.expanduser(entry["path"]))
+    branch = f"{m.group(1)}/{m.group(2)}"
+    path = pathlib.Path(_worktree_root(), os.path.basename(repo), m.group(1), m.group(2))
+    info = worktree_info(path)
+    if not info or os.path.realpath(info["main"]) != repo:
+        print(f"csm: {path} is not a worktree of {repo}", file=sys.stderr)
+        sys.exit(1)
+    dirty = [x[3:] for x in _git(path, "status", "--porcelain").stdout.splitlines() if x]
+    if dirty and '--discard' not in args:
+        print(f"csm: not removed, {len(dirty)} uncommitted file(s) in {path}: {', '.join(dirty[:10])}"
+              f"{' ...' if len(dirty) > 10 else ''}  (commit them, or --discard to drop them)", file=sys.stderr)
+        sys.exit(1)
+    if _ref_exists(repo, f"refs/heads/{branch}"):
+        only = _git(repo, "rev-list", "--count", branch, "--not", f"--exclude={branch}",
+                    "--branches", "--remotes").stdout.strip()
+        if only not in ("", "0"):
+            print(f"csm: not removed, {only} commit(s) exist only on {branch}; push or merge them first.",
+                  file=sys.stderr)
+            sys.exit(1)
+    r = _git(repo, "worktree", "remove", *(["--force"] if dirty else []), str(path))
+    if r.returncode != 0:
+        print(f"csm: git worktree remove failed: {r.stderr.strip()}", file=sys.stderr)
+        sys.exit(1)
+    if _ref_exists(repo, f"refs/heads/{branch}"):
+        _git(repo, "branch", "-D", branch)  # safe: its commits are on another branch or the remote
+    for d in (path.parent, path.parent.parent):  # ticket and repo folders, once empty
+        try:
+            d.rmdir()
+        except OSError:
+            break
+    print(f"Removed worktree {path} and branch {branch}"
+          f"{f' ({len(dirty)} uncommitted file(s) dropped)' if dirty else ''}")
+
+
 def cmd_worktrees(args):
     """csm worktrees [DIR]: the project's linked worktrees with branch and unsaved work."""
     target = _profile_target(args)
@@ -3328,6 +3378,8 @@ def main():
     elif cmd == 'worktree':
         if args[1:2] == ['new']:
             cmd_worktree_new(args[2:])
+        elif args[1:2] == ['remove']:
+            cmd_worktree_remove(args[2:])
         else:
             print("Usage: csm worktree new TICKET[/N] [DIR]", file=sys.stderr)
             sys.exit(1)

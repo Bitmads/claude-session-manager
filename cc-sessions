@@ -4790,8 +4790,8 @@ def cmd_attach(prefix, wait=180, first=None):
     short id of the session to open (csm new / run / resume pass the one they started); without
     it, the newest live session of the chain. After a hop it opens that session's own successor
     (the bumped name), never another live session of the ticket; ends when none shows up. /exit
-    in the attached session ends that session and returns to the shell; leaving it (← or
-    Ctrl+Z) keeps it running."""
+    in the attached session ends that session and returns to the shell; Ctrl+Z leaves it
+    running and gives the tab back (← only opens Claude's agent list)."""
     seen, want, after, prev = set(), first, None, None
     try:
         while True:

@@ -306,8 +306,10 @@ Leaving an attached session: `/exit` ends it (`claude stop`, then `claude rm`
 so it leaves the agent list; a session in a git worktree is only stopped,
 because `claude rm` also deletes a session's worktree) and returns to the
 shell. Without csm, `/exit` in a background session only opens Claude's agent
-view, and the session keeps running. `←` (agent view) or `Ctrl+Z` leave it
-running. The conversation is always kept: `csm resume SET-123` brings it back.
+view, and the session keeps running. `Ctrl+Z` gives the tab back to the shell
+with the session still running (then `csm attach SET-123/2` follows it again); `←`
+only opens Claude's agent list inside the tab. The conversation is always kept:
+`csm resume SET-123` brings it back.
 
 The `/hop` skill does three things in the current session before hopping:
 

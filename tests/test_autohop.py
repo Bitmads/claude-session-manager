@@ -84,10 +84,10 @@ class AutoHop(unittest.TestCase):
         out, calls = self.run_hop()
         self.assertEqual(proc.wait(timeout=5), -signal.SIGTERM)
         self.assertNotIn("stop abcdef12", calls)
-        self.assertIn("csm attach SET-7", out)
+        self.assertIn("csm attach SET-7/2", out)
         # the tab's shell (the claude process's parent) gets a marker: its zsh hook runs csm attach
         marker = pathlib.Path(ccs.HOP_PENDING_DIR, str(os.getpid()))
-        self.assertEqual(marker.read_text().strip(), "SET-7")
+        self.assertEqual(marker.read_text().strip(), "SET-7/2")
 
     def test_hop_prompt_starts_with_a_visible_hop_line(self):
         _, calls = self.run_hop()
@@ -96,7 +96,7 @@ class AutoHop(unittest.TestCase):
     def test_run_starts_a_chain_and_attaches_to_it(self):
         watched = []
         orig = ccs.cmd_attach
-        ccs.cmd_attach = lambda prefix, wait=180: watched.append(prefix)
+        ccs.cmd_attach = lambda prefix, wait=180, first=None: watched.append((prefix, first))
         try:
             out = io.StringIO()
             with redirect_stdout(out), redirect_stderr(out):
@@ -105,12 +105,12 @@ class AutoHop(unittest.TestCase):
             ccs.cmd_attach = orig
         calls = self.log.read_text().splitlines()
         self.assertEqual(calls[0], "--bg -n SET-9/1.001: Long job --permission-mode auto Do the long job")
-        self.assertEqual(watched, ["SET-9/1"])
+        self.assertEqual(watched, [("SET-9/1", "beef1234")])  # the started session, not the newest of SET-9/1
 
     def test_new_session_starts_in_background_and_is_attached(self):
         watched = []
         orig = ccs.cmd_attach
-        ccs.cmd_attach = lambda prefix, wait=180: watched.append(prefix)
+        ccs.cmd_attach = lambda prefix, wait=180, first=None: watched.append((prefix, first))
         try:
             out = io.StringIO()
             with redirect_stdout(out), redirect_stderr(out):
@@ -118,7 +118,7 @@ class AutoHop(unittest.TestCase):
         finally:
             ccs.cmd_attach = orig
         self.assertEqual(self.log.read_text().splitlines()[0], "--bg -n SET-9/2.001: New thing --permission-mode auto")
-        self.assertEqual(watched, ["SET-9/2"])
+        self.assertEqual(watched, [("SET-9/2", "beef1234")])
 
     def test_new_session_in_foreground_when_asked(self):
         seen = []
@@ -136,7 +136,7 @@ class AutoHop(unittest.TestCase):
         attached = []
         orig_scan, orig_attach = ccs.scan_transcripts, ccs.cmd_attach
         ccs.scan_transcripts = lambda: [self.match]
-        ccs.cmd_attach = lambda prefix, wait=180: attached.append(prefix)
+        ccs.cmd_attach = lambda prefix, wait=180, first=None: attached.append((prefix, first))
         out = io.StringIO()
         try:
             with redirect_stdout(out), redirect_stderr(out):
@@ -152,19 +152,19 @@ class AutoHop(unittest.TestCase):
     def test_resume_an_ended_terminal_session_in_the_background_with_its_name(self):
         out, calls, attached = self.resume([])
         self.assertEqual(calls, [f"--bg --resume {self.match['session_id']} -n SET-7/2.003: Saves --permission-mode auto"])
-        self.assertEqual(attached, ["SET-7/2"])
+        self.assertEqual(attached, [("SET-7/2", "beef1234")])
 
     def test_resume_a_stopped_background_session_without_flags(self):
         out, calls, attached = self.resume([{"id": "abcdef12", "kind": "background", "state": "stopped",
                                              "sessionId": self.match["session_id"], "name": self.match["title"]}])
         self.assertEqual(calls, [f"--bg --resume {self.match['session_id']}"])
-        self.assertEqual(attached, ["SET-7/2"])
+        self.assertEqual(attached, [("SET-7/2", "beef1234")])  # the id `claude --bg` printed
 
     def test_resume_a_running_background_session_just_attaches(self):
         out, calls, attached = self.resume([{"id": "abcdef12", "kind": "background", "status": "idle",
                                              "sessionId": self.match["session_id"], "name": self.match["title"]}])
         self.assertEqual(calls, [])
-        self.assertEqual(attached, ["SET-7/2"])
+        self.assertEqual(attached, [("SET-7/2", "abcdef12")])
         self.assertIn("→ finding SET-7", out)  # said at once: the transcript scan takes seconds
 
     def test_resume_refuses_a_session_still_open_in_a_terminal(self):
@@ -184,6 +184,60 @@ class AutoHop(unittest.TestCase):
         self.assertEqual(ccs._find_hop_session(sessions, "lab-17/1")["session_id"], "c")
         self.assertEqual(ccs._find_hop_session(sessions, "Monolith")["session_id"], "d")  # text: newest activity
 
+    def test_hop_starts_in_the_folder_the_session_started_in(self):
+        # a session that later worked in a subfolder must not move its successor there
+        sub = pathlib.Path(self.match["cwd"], "apps", "mobile")
+        sub.mkdir(parents=True)
+        self.match.update(start_cwd=self.match["cwd"], cwd=str(sub))
+        seen = []
+        orig = ccs.subprocess.run
+        ccs.subprocess.run = lambda cmd, **kw: (seen.append(kw.get("cwd")), orig(cmd, **kw))[1]
+        try:
+            self.run_hop()
+        finally:
+            ccs.subprocess.run = orig
+        self.assertEqual(seen[0], self.match["start_cwd"])
+
+    def test_hop_starts_in_the_worktree_the_session_isolated_into(self):
+        # a background session in a main checkout moves into its ticket's worktree before its
+        # first edit; its successor must start there (entering it by path stops at a prompt)
+        t = pathlib.Path(self.tmp.name)
+        repo, wt = t / "repo", t / "worktrees" / "repo" / "SET-7" / "2"
+        run = lambda *a: subprocess.run(["git", *a], check=True, capture_output=True)
+        run("init", "-q", "-b", "main", str(repo))
+        run("-C", str(repo), "-c", "user.email=t@e", "-c", "user.name=t", "commit", "-q", "--allow-empty", "-m", "i")
+        run("-C", str(repo), "worktree", "add", "-q", "-b", "SET-7/2", str(wt))
+        self.match.update(start_cwd=str(repo), cwd=str(wt / "src"))
+        (wt / "src").mkdir()
+        seen = []
+        orig = ccs.subprocess.run
+        ccs.subprocess.run = lambda cmd, **kw: (seen.append((cmd[:2], kw.get("cwd"))), orig(cmd, **kw))[1]
+        try:
+            self.run_hop()
+        finally:
+            ccs.subprocess.run = orig
+        self.assertIn((["claude", "--bg"], str(wt)), seen)
+        # another repo's worktree, or none: the start folder as before
+        self.assertEqual(ccs._hop_folder({"start_cwd": str(t), "cwd": str(wt)}), str(t))
+        self.assertEqual(ccs._hop_folder({"start_cwd": str(repo), "cwd": str(repo / "x")}), str(repo))
+
+    def test_hop_and_resume_stop_clearly_when_the_folder_is_gone(self):
+        self.match["start_cwd"] = self.match["cwd"] = "/nonexistent/worktrees/SET-7/2"
+        with self.assertRaises(SystemExit):
+            self.run_hop()
+        self.assertFalse(self.log.exists())  # claude was never called
+        out, calls, attached = self.resume([])
+        self.assertIn("/nonexistent/worktrees/SET-7/2", out)
+        self.assertEqual((calls, attached), ([], []))
+
+    def test_run_refuses_a_title_without_ticket_phase_and_session(self):
+        out = io.StringIO()
+        with redirect_stdout(out), redirect_stderr(out):
+            with self.assertRaises(SystemExit):
+                ccs.cmd_run(["SET-9 Long job", "Do it"])
+        self.assertFalse(self.log.exists())
+        self.assertIn("TICKET/N.S: Title", out.getvalue())
+
     def test_mode_is_passed_through(self):
         self.agents([])
         _, calls = self.run_hop(mode="default")
@@ -191,9 +245,12 @@ class AutoHop(unittest.TestCase):
 
     def test_hopping_another_session_does_not_stop_this_one(self):
         os.environ["CLAUDE_CODE_SESSION_ID"] = "99999999-0000-0000-0000-000000000000"
+        ccs._mark_grind("99999999", "SET-1", self.match["cwd"])
         self.agents([])
         _, calls = self.run_hop()
         self.assertEqual(len(calls), 1, calls)
+        self.assertTrue(pathlib.Path(ccs.GRIND_DIR, "99999999.json").is_file())  # its own chain keeps grinding
+        self.assertFalse(pathlib.Path(ccs.GRIND_DIR, "beef1234.json").exists())
 
     def test_newest_session_of_a_chain(self):
         agents = [
@@ -286,6 +343,28 @@ class AttachExit(unittest.TestCase):
         out, calls, _ = self.attach()
         self.assertEqual(calls, ["attach a1", "stop a1"])
 
+    def test_exit_after_the_session_moved_into_a_worktree_only_stops_it(self):
+        # the row still names the launch folder; the transcript shows the worktree it moved into
+        with self.transcript.open("a") as f:
+            f.write(json.dumps({"type": "user", "cwd": "/w/SET-7/2"}) + "\n")
+        ccs.worktree_info = lambda path: {"path": "/w/SET-7/2", "main": "/m", "branch": "SET-7/2"} \
+            if path == "/w/SET-7/2" else None
+        os.environ["FAKE_TYPE_EXIT"] = EXIT_LINE
+        out, calls, _ = self.attach()
+        self.assertEqual(calls, ["attach a1", "stop a1"])
+
+    def test_a_hop_out_of_a_worktree_the_session_moved_into_keeps_the_predecessor(self):
+        with self.transcript.open("a") as f:
+            f.write(json.dumps({"type": "user", "cwd": "/w/SET-7/2"}) + "\n")
+        ccs.worktree_info = lambda path: {"path": "/w/SET-7/2", "main": "/m", "branch": "SET-7/2"} \
+            if path == "/w/SET-7/2" else None
+        nxt = pathlib.Path(self.tmp.name) / "next.json"
+        self.agents(nxt, [dict(self.row("a1", "SET-7/2.003: Saves"), state="stopped", status=None),
+                          self.row("b2", "SET-7/2.004: Saves")])
+        os.environ["FAKE_NEXT_AGENTS"] = str(nxt)
+        out, calls, _ = self.attach()
+        self.assertEqual(calls, ["attach a1", "attach b2"])
+
     def test_tool_output_that_quotes_exit_does_not_end_the_session(self):
         os.environ["FAKE_TYPE_EXIT"] = json.dumps({"type": "user", "message": {"content": [
             {"type": "tool_result", "content": "<command-name>/exit</command-name>"}]}})
@@ -314,7 +393,47 @@ class AttachExit(unittest.TestCase):
                           self.row("b2", "SET-7/2.004: Saves")])
         os.environ["FAKE_NEXT_AGENTS"] = str(nxt)
         out, calls, _ = self.attach()
+        # the hopped-away session leaves `claude agents` once its successor runs
+        self.assertEqual(calls, ["attach a1", "rm a1", "attach b2"])
+
+    def test_a_hop_in_a_worktree_keeps_the_stopped_predecessor(self):
+        # `claude rm` deletes a session's worktree: never for a session that runs in one
+        self.worktree = {"path": "/w", "main": "/m", "branch": "SET-7/2"}
+        nxt = pathlib.Path(self.tmp.name) / "next.json"
+        self.agents(nxt, [dict(self.row("a1", "SET-7/2.003: Saves"), state="stopped", status=None),
+                          self.row("b2", "SET-7/2.004: Saves")])
+        os.environ["FAKE_NEXT_AGENTS"] = str(nxt)
+        out, calls, _ = self.attach()
         self.assertEqual(calls, ["attach a1", "attach b2"])
+
+    def test_attach_opens_the_given_session_not_the_newest_of_the_chain(self):
+        # csm resume / new / run pass the session they started: a higher one may run too
+        self.agents(os.environ["FAKE_AGENTS"], [self.row("a1", "SET-7/2.003: Saves"),
+                                                self.row("c3", "SET-7/2.009: Saves")])
+        out = io.StringIO()
+        with redirect_stdout(out), redirect_stderr(out):
+            ccs.cmd_attach("SET-7/2", wait=2, first="a1")
+        calls = [c for c in self.log.read_text().splitlines() if not c.startswith("agents")]
+        self.assertEqual(calls, ["attach a1"])
+        self.assertIn("keeps running", out.getvalue())
+
+    def test_leaving_while_a_newer_session_runs_does_not_switch_to_it(self):
+        self.agents(os.environ["FAKE_AGENTS"], [self.row("a1", "SET-7/2.003: Saves"),
+                                                self.row("c3", "SET-7/2.009: Other job")])
+        out = io.StringIO()
+        with redirect_stdout(out), redirect_stderr(out):
+            ccs.cmd_attach("SET-7/2", wait=2, first="a1")
+        calls = [c for c in self.log.read_text().splitlines() if not c.startswith("agents")]
+        self.assertEqual(calls, ["attach a1"])
+
+    def test_a_hop_follows_its_own_successor_by_name(self):
+        nxt = pathlib.Path(self.tmp.name) / "next.json"
+        self.agents(nxt, [dict(self.row("a1", "SET-7/2.003: Saves"), state="stopped", status=None),
+                          self.row("c3", "SET-7/2.009: Other job"),
+                          self.row("b2", "SET-7/2.004: Saves")])
+        os.environ["FAKE_NEXT_AGENTS"] = str(nxt)
+        out, calls, _ = self.attach()
+        self.assertEqual(calls, ["attach a1", "rm a1", "attach b2"])
 
     def test_a_stopped_session_without_successor_does_not_wait_long(self):
         nxt = pathlib.Path(self.tmp.name) / "next.json"

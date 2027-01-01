@@ -297,6 +297,26 @@ the Stop hook below (limit: 30 hops per chain):
 {"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "python3 /path/to/cc-sessions round-check", "timeout": 10}]}]}}
 ```
 
+### Claude Code's worktrees in the csm worktree root (optional)
+
+These hooks make `claude -w NAME`, the `EnterWorktree` tool, background-session
+isolation and subagents with `isolation: worktree` put their worktree under the
+csm worktree root (`<root>/<repo>/_agents/<name>`, or the ticket's own folder for
+a name like `SET-123/2`) instead of `<repo>/.claude/worktrees`, and remove an
+agent's clean folder when it finishes (README, "Claude Code's own worktrees"):
+
+```json
+{"hooks": {
+  "WorktreeCreate": [{"hooks": [{"type": "command", "command": "python3 /path/to/cc-sessions worktree hook", "timeout": 120}]}],
+  "WorktreeRemove": [{"hooks": [{"type": "command", "command": "python3 /path/to/cc-sessions worktree hook", "timeout": 60}]}],
+  "SubagentStop":   [{"hooks": [{"type": "command", "command": "python3 /path/to/cc-sessions worktree hook", "timeout": 60}]}]
+}}
+```
+
+Outside a git repository the hook refuses, and Claude Code then edits in place.
+Check it once: `claude -w test-csm` in a repo should start in
+`<root>/<repo>/_agents/test-csm`.
+
 ## Verify
 
 ```bash

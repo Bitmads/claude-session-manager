@@ -8,6 +8,7 @@ import json
 import os
 import pathlib
 import shutil
+import subprocess
 import tempfile
 import unittest
 import importlib.machinery
@@ -296,6 +297,158 @@ class TestKeys(unittest.TestCase):
         for c in "HNRMSDPUK":
             self.assertIn(f"Alt+{c}", listed)
 
+
+
+class StartFolder(unittest.TestCase):
+    """A hop, resume or picker Enter starts where the session started, not where it ended up."""
+
+    def test_full_quick_and_cached_rows_keep_the_start_folder(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        f = pathlib.Path(tmp.name) / "proj" / "S1.jsonl"
+        f.parent.mkdir()
+        f.write_text(user("first prompt here", "2026-12-31T01:00:00Z", cwd="/w/repo")
+                     + assistant("2026-12-31T01:00:05Z", 10, cwd="/w/repo/apps/mobile"))
+        row = ccs._parse_full(f, "proj")
+        self.assertEqual((row["start_cwd"], row["cwd"]), ("/w/repo", "/w/repo/apps/mobile"))
+        lite = ccs._session_row(f, "proj", ccs._parse_lite(f, f.stat().st_size), False)
+        self.assertEqual(lite["start_cwd"], "/w/repo")
+        tot = ccs._new_totals()
+        off = ccs._parse_from(f, tot, 0)
+        with open(f, "a") as fh:
+            fh.write(user("later prompt", "2026-12-31T02:00:00Z", cwd="/w/repo/backend"))
+        ccs._parse_from(f, tot, off)  # incremental: the start folder never moves
+        self.assertEqual(tot["start_cwd"], "/w/repo")
+
+    def test_old_cache_version_is_rebuilt(self):
+        # entries saved before start_cwd existed have no such total
+        self.assertGreaterEqual(ccs._SESSION_CACHE_VERSION, 2)
+
+
+class PickerExit(unittest.TestCase):
+    def test_new_session_from_the_picker_returns_after_its_chain(self):
+        # Alt+N: _start_new attaches and returns; cmd_pick must not then look for a session id
+        class Cache:
+            errors = {}
+            @classmethod
+            def load(cls): return cls()
+            def refresh(self): pass
+            def sessions(self): return [{"session_id": "x"}]
+            def pending(self): return []
+            def save(self): pass
+        started = []
+        names = ("SessionCache", "_run_curses", "_start_new", "_bg_refresh", "_load_open_groups", "_save_open_groups")
+        old = {n: getattr(ccs, n) for n in names}
+        ccs.SessionCache, ccs._bg_refresh = Cache, (lambda st, ev: None)
+        ccs._run_curses = lambda fn: {"new_title": "SET-9/1.001: New"}
+        ccs._start_new = lambda title: started.append(title)
+        ccs._load_open_groups, ccs._save_open_groups = (lambda: set()), (lambda g: None)
+        try:
+            ccs.cmd_pick()
+        finally:
+            for n, v in old.items():
+                setattr(ccs, n, v)
+        self.assertEqual(started, ["SET-9/1.001: New"])
+
+    def test_concurrent_saves_use_their_own_temp_files(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        cache = ccs.SessionCache(pathlib.Path(tmp.name) / "sessions.json")
+        cache.dirty = True
+        names, orig = [], ccs.os.replace
+        ccs.os.replace = lambda a, b: (names.append(str(a)), orig(a, b))[1]
+        try:
+            import threading
+            t = threading.Thread(target=cache.save)
+            t.start(); t.join()
+            cache.dirty = True
+            cache.save()
+        finally:
+            ccs.os.replace = orig
+        self.assertEqual(len(set(names)), 2, names)
+
+
+class PickerFlow(unittest.TestCase):
+    """The picker starts sessions the csm way: background + attach, so hops stay in the tab."""
+
+    def pick(self, selected, env=None):
+        class Cache:
+            errors = {}
+            @classmethod
+            def load(cls): return cls()
+            def refresh(self): pass
+            def sessions(self): return [{"session_id": "x"}]
+            def pending(self): return []
+            def save(self): pass
+        calls = []
+        names = ("SessionCache", "_run_curses", "_bg_refresh", "_load_open_groups", "_save_open_groups",
+                 "_resume_session", "_hop_session", "cmd_attach")
+        old = {n: getattr(ccs, n) for n in names}
+        old_exec, old_env = ccs.os.execvp, dict(os.environ)
+        ccs.SessionCache, ccs._bg_refresh = Cache, (lambda st, ev: None)
+        ccs._run_curses = lambda fn: selected
+        ccs._load_open_groups, ccs._save_open_groups = (lambda: set()), (lambda g: None)
+        ccs._resume_session = lambda m, query=None: calls.append(("resume", m["session_id"]))
+        ccs._hop_session = lambda m, **kw: (calls.append(("hop", m["session_id"], kw.get("background"))), "beef1234")[1]
+        ccs.cmd_attach = lambda prefix, wait=180, first=None: calls.append(("attach", prefix, first))
+        ccs.os.execvp = lambda f, a: calls.append(("exec", a))
+        os.environ.update(env or {})
+        try:
+            ccs.cmd_pick()
+        finally:
+            for n, v in old.items():
+                setattr(ccs, n, v)
+            ccs.os.execvp = old_exec
+            os.environ.clear()
+            os.environ.update(old_env)
+        return calls
+
+    def test_enter_resumes_in_the_background_and_attaches(self):
+        calls = self.pick({"session_id": "S1", "title": "SET-7/2.003: Saves", "cwd": "/tmp"},
+                          {"CSM_FOREGROUND": "0"})
+        self.assertEqual(calls, [("resume", "S1")])
+
+    def test_enter_in_foreground_mode_is_plain_claude_resume(self):
+        calls = self.pick({"session_id": "S1", "title": "SET-7/2.003: Saves", "cwd": "/tmp"},
+                          {"CSM_FOREGROUND": "1"})
+        self.assertEqual(calls, [("exec", ["claude", "--resume", "S1"])])
+
+    def test_alt_h_hops_in_the_background_and_attaches_the_new_session(self):
+        src = {"session_id": "S1", "title": "SET-7/2.003: Saves", "cwd": "/tmp"}
+        calls = self.pick({"hop": src, "message": None}, {"CSM_FOREGROUND": "0"})
+        self.assertEqual(calls, [("hop", "S1", True), ("attach", "SET-7/2", "beef1234")])
+
+
+class WorktreeSessions(unittest.TestCase):
+    """Sessions that ran in a repo's worktrees belong to that repo in the picker."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        t = pathlib.Path(self.tmp.name)
+        self.repo, self.root = t / "dev" / "visited.to", t / "worktrees"
+        (self.repo / "backend").mkdir(parents=True)
+        (self.root / "visited.to" / "VIS-35" / "1").mkdir(parents=True)
+        old_root, old_cwd = ccs._worktree_root, os.getcwd()
+        ccs._worktree_root = lambda: str(self.root)
+        self.addCleanup(lambda: (setattr(ccs, "_worktree_root", old_root), os.chdir(old_cwd)))
+        self.wt_session = {"title": "VIS-35/1.004: Mobile", "project": "-x-worktrees-visited-to-VIS-35-1",
+                           "start_cwd": str(self.root / "visited.to" / "VIS-35" / "1"),
+                           "cwd": str(self.root / "visited.to" / "VIS-35" / "1" / "app")}
+        self.main_session = {"title": "VIS-36/1.002: Server", "project": "-x-dev-visited-to",
+                             "start_cwd": str(self.repo), "cwd": str(self.repo / "backend")}
+        self.other = {"title": "CAP-1/1.001: Other", "project": "-x-dev-open-captions",
+                      "start_cwd": str(t / "dev" / "open-captions"), "cwd": str(t / "dev" / "open-captions")}
+
+    def test_current_scope_has_the_repos_worktree_sessions(self):
+        subprocess.run(["git", "init", "-q", str(self.repo)], check=True)
+        os.chdir(self.repo)
+        got = ccs._filter_scope([self.wt_session, self.main_session, self.other], "current")
+        self.assertEqual([s["title"] for s in got], ["VIS-35/1.004: Mobile", "VIS-36/1.002: Server"])
+
+    def test_worktree_sessions_show_under_their_repo(self):
+        self.assertEqual(ccs._session_label(self.wt_session), "visited.to")
+        self.assertEqual(ccs._session_label(self.main_session), "visited.to")
 
 if __name__ == "__main__":
     unittest.main()

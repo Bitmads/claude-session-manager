@@ -1,11 +1,20 @@
 ---
 name: hop
-description: Update docs, write a detailed handoff, then print the command that starts the continuation session
+description: Update docs, write a detailed handoff, then continue in a new session by itself (csm hop --bg)
 ---
 
 # Hop — Session Continuation
 
-When the user invokes /hop, do these three steps in order.
+When the user invokes /hop, do these three steps in order, after step 0.
+
+## 0. Wait for running agents
+
+If any subagent, teammate (named agent you talk to with SendMessage) or workflow
+of this session is still working, don't hop yet:
+quitting this session for the hop ends them and their results are lost. Tell
+the user in one line which ones are still running, start no new ones, and wait
+for their results (each one's notice wakes you). Fold their results into the
+docs and handoff, then go on with step 1. If the user says to hop anyway, hop.
 
 Anything the user typed after `/hop` is a message for the NEXT session, not an
 instruction for this one. Don't act on it here; pass it through unchanged in
@@ -65,22 +74,19 @@ Sections, in this order (write "none" rather than dropping a section):
 10. **Live state**: uncommitted changes, branches, running processes or
     services, deployed versions, and temp files in use.
 
-## 3. Hop
+## 3. Hop (continues by itself)
 
-Run this, with the absolute path of the handoff from step 2:
+First write your last message: one line, "Hopping to <next session name>; follow it with: csm attach <TICKET>/<N>" (the next name = this session's name with the session number + 1, e.g. `SET-7/2.003` -> `SET-7/2.004`). Then, as your very last action, run this with the absolute path of the handoff from step 2:
 
 ```bash
-python3 /media/nvme4tb/DEV/claude-session-manager/cc-sessions hop --dry-run --handoff "<handoff path>" --message '<text after /hop>'
+python3 /media/nvme4tb/DEV/claude-session-manager/cc-sessions hop --bg --handoff "<handoff path>" --message '<text after /hop>'
 ```
 
-`--message` carries the user's text after `/hop` verbatim: same words, no
-rewording, no additions. Wrap it in single quotes and write each `'` inside it
-as `'\''`. If the user typed nothing after `/hop`, leave `--message` out.
+It starts the next session as a Claude Code background session (the folder this session started in, same name with the session number + 1, auto mode, a first line "──── hop: old → new at HH:MM ────", the previous transcript and the handoff), then ends this session: a background session with `claude stop`, a terminal session with a normal SIGTERM (both run the SessionEnd hooks). The user follows the chain in any tab with `csm attach <TICKET>/<N>` (N = this session's phase, e.g. `SET-7/2`); `csm run "<name>" "<prompt>"` starts a chain and watches it.
 
-Your final message must be exactly the command line it prints on stdout, as
-plain text: no code fence, no heading, no summary, nothing before or after it.
-Leave out any stderr lines such as `# copied to clipboard`. If the command
-fails, show the error instead.
+`--message` carries the user's text after `/hop` verbatim: same words, no rewording, no additions. Wrap it in single quotes and write each `'` inside it as `'\''`. If the user typed nothing after `/hop`, leave `--message` out.
+
+Manual hop only when the user asks for it (`/hop manual`): run the same command with `--dry-run` instead of `--bg`; then your final message must be exactly the command line it prints on stdout, as plain text (no code fence, nothing before or after it; leave out stderr lines such as `# copied to clipboard`). If a command fails, show the error instead.
 
 Clipboard copy is handled by the tool itself (configure `copy.command` in
 ~/.claude/csm.json or set $CSM_COPY_CMD).

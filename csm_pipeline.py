@@ -18,6 +18,7 @@ import json
 import os
 import pathlib
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -41,7 +42,7 @@ PIPELINE = {
         "plan-check": ["Findings"],
         "develop": ["Changes", "Tests", "Commands run"],
         "review": ["Findings"],
-        "qa": ["Results", "Goal check"],
+        "qa": ["Results", "Coverage", "Goal check"],
         "handoff": ["What changed", "Proof", "Tests", "Risks", "Deploy and verify", "Open items"],
     },
     "permission_mode": "auto",
@@ -117,7 +118,8 @@ def _fill(text, values):
 
 
 def _next_command(sdir):
-    return f"{sys.executable} {_ccs().SCRIPT_DIR / 'cc-sessions'} pipeline next --state {sdir}"
+    return (f"{shlex.quote(sys.executable)} {shlex.quote(str(_ccs().SCRIPT_DIR / 'cc-sessions'))} "
+            f"pipeline next --state {shlex.quote(str(sdir))}")
 
 
 def _previous(st, sdir):
@@ -187,12 +189,43 @@ def _stop(st, sdir, reason):
 
 # ── Commands ─────────────────────────────────────────────────────────
 
+def _stage_folder(ticket, cwd):
+    """The folder every stage session works in. From a main checkout that is the ticket's
+    worktree (made when missing): Claude Code moves a background session in a main checkout into
+    a worktree before its first edit, so stages started there would not share one folder and
+    review and qa would read code without the developer's changes. Unchanged inside a worktree,
+    outside git, or where the repo lets background sessions edit in place (worktree.bgIsolation
+    "none")."""
+    c = _ccs()
+    repo = c._main_checkout(cwd)
+    if not repo or c.worktree_info(cwd) or c._claude_setting(repo, "worktree", "bgIsolation") == "none":
+        return cwd
+    branch = c._git(repo, "branch", "--show-current").stdout.strip()
+    m = re.match(rf"^{re.escape(ticket)}/(\d+)$", branch)
+    held = c._main_holds_branch(repo, ticket, m.group(1)) if m else ''
+    if held:
+        print(f"csm pipeline: {held}", file=sys.stderr)
+        sys.exit(1)
+    wt, err = c._ticket_worktree(repo, ticket)
+    if err:
+        print(f"csm pipeline: {err}", file=sys.stderr)
+        sys.exit(1)
+    print(f"worktree: {wt['path']} (branch {wt['branch']}); every stage works there")
+    return str(wt["path"])
+
+
 def start(ticket, goal, cwd):
-    cwd = os.path.abspath(cwd)
+    if not _ccs()._TICKET_RE.match(ticket or ""):
+        print(f"csm pipeline: {ticket!r} is not a ticket (like SET-123)", file=sys.stderr)
+        sys.exit(1)
+    cwd = _stage_folder(ticket, os.path.abspath(cwd))
     sdir = state_dir(ticket, cwd)
     if (sdir / "state.json").exists():
-        print(f"csm pipeline: {ticket} already has a pipeline in {sdir}", file=sys.stderr)
-        sys.exit(1)
+        old = _load(sdir)
+        if old.get("status") != "stopped" or old.get("stages"):
+            print(f"csm pipeline: {ticket} already has a pipeline in {sdir}", file=sys.stderr)
+            sys.exit(1)
+        (sdir / "STOPPED.md").unlink(missing_ok=True)  # its first stage never started: start again
     sdir.mkdir(parents=True, exist_ok=True)
     (sdir / "goal.md").write_text(goal.strip() + "\n")
     st = {"ticket": ticket, "goal": goal.strip(), "short": _short(goal), "cwd": cwd,
@@ -211,6 +244,58 @@ def _missing_sections(text, stage):
     return [s for s in PIPELINE["sections"][stage] if s.lower() not in heads]
 
 
+def _section(text, name):
+    """The body under the heading `name` (any level), up to the next heading of that level or
+    higher; '' when missing. Lines inside ``` blocks are never headings (`# tests 12`)."""
+    lines, out, level, fenced = text.split("\n"), [], None, False
+    for line in lines:
+        if line.lstrip().startswith("```"):
+            fenced = not fenced
+        m = None if fenced or line.lstrip().startswith("```") else re.match(r"^(#{1,6})\s+(.+?)\s*#*\s*$", line)
+        if m and level is not None and len(m.group(1)) <= level:
+            break
+        if level is not None:
+            out.append(line)
+        elif m and m.group(2).strip().lower() == name.lower():
+            level = len(m.group(1))
+    return "\n".join(out)
+
+
+COMMAND_BLOCK_RE = re.compile(r"```[^\n]*\n(.*?)```", re.S)
+
+
+def _command_blocks(body):
+    """[(commands, exit codes)] of the fenced blocks in body that hold a `$ command` line."""
+    out = []
+    for block in COMMAND_BLOCK_RE.findall(body):
+        cmds = [ln[2:].strip() for ln in block.splitlines() if ln.startswith("$ ")]
+        codes = [int(c) for c in re.findall(r"(?mi)^exit\s+(\d+)\s*$", block)]
+        if cmds:
+            out.append((cmds, codes))
+    return out
+
+
+def qa_proof_problems(text, verdict):
+    """Why a QA report does not prove its verdict ([] = it does). Every verdict needs the
+    commands with their output and exit codes under Results; `done` also needs every exit 0
+    and real coverage percentages under Coverage."""
+    problems = []
+    blocks = _command_blocks(_section(text, "Results"))
+    if not blocks:
+        problems.append("Results has no command block (```, a `$ command` line, its output, `exit N`)")
+    elif any(not codes for _, codes in blocks):
+        problems.append("a command block under Results has no `exit N` line")
+    elif verdict == "done":
+        failed = [c[0] for c, codes in blocks if any(codes)]
+        if failed:
+            problems.append(f"VERDICT: done, but these commands exited non-zero: {', '.join(failed)}")
+        if len({c for cmds, _ in blocks for c in cmds}) < 2:
+            problems.append("Results shows fewer than two commands (the full test suite and the real build)")
+    if verdict == "done" and not re.search(r"\d+(?:\.\d+)?\s*%", _section(text, "Coverage")):
+        problems.append("Coverage has no coverage percentage (run the project's coverage tool)")
+    return problems
+
+
 def read_verdict(sdir, entry):
     """(verdict, reason): verdict is done|redo from a valid report, else blocked with why."""
     path = sdir / entry["report"]
@@ -227,6 +312,10 @@ def read_verdict(sdir, entry):
         return "blocked", f"the {entry['stage']} stage is blocked: see {path}"
     if m.group(1) == "redo" and entry["stage"] not in PIPELINE["redo_to"]:
         return "blocked", f"the {entry['stage']} stage cannot answer redo: see {path}"
+    if entry["stage"] == "qa":
+        problems = qa_proof_problems(text, m.group(1))
+        if problems:
+            return "blocked", f"{path} does not prove `VERDICT: {m.group(1)}`: {'; '.join(problems)}"
     return m.group(1), ""
 
 
@@ -289,8 +378,10 @@ def next(session_id, state=None):
         sys.exit(1)
     st = _load(sdir)
     if st["status"] != "running" or "verdict" in st["stages"][-1] or not _caller_ok(st, session_id):
-        print(f"csm pipeline next: this session is not the current stage of {st['ticket']} "
-              f"({st['status']}); nothing done", file=sys.stderr)
+        msg = (f"{st['ticket']}: `pipeline next` from a session that is not the current stage "
+               f"({st['stages'][-1]['name'] if st['stages'] else 'none'}, {st['status']}); nothing done")
+        print(f"csm pipeline next: {msg}", file=sys.stderr)
+        _notify(msg)
         sys.exit(1)
     action, stage, extra = decide(st, sdir)
     if action == "stop":

@@ -61,14 +61,14 @@ every plain letter stays free for search.
 |-----|--------|
 | type | Search: letters and digits filter at once (groups with matches open); Backspace edits |
 | Esc | Clear the search; on an empty search, quit |
-| Enter | Resume the selected session (a closed group: its newest session) |
+| Enter | Resume the selected session (a closed group: its newest session) in the background and attach, like `csm resume`, so its hops stay in this tab (`sessions.background: false` or `CSM_FOREGROUND=1`: plain `claude --resume`) |
 | Right / Left | Open / close the selected group (Left on a session closes its group) |
 | Shift+Right / Shift+Left | Open / close all groups |
 | Up/Down, PgUp/PgDn, Home/End | Move |
 | Ctrl+U / Ctrl+D | Page up / down (in the Obsidian terminal plugin PgUp/PgDn/Home/End scroll the terminal instead) |
-| Tab | Toggle scope: Current directory / All |
+| Tab | Toggle scope: Current directory (from a main checkout also its worktrees' sessions) / All |
 | Shift+Tab | Cycle view: Grouped-Date, Grouped-A-Z, Flat-Date, Flat-A-Z |
-| Alt+H | Hop: continue the selected session in a new one (asks for an optional note) |
+| Alt+H | Hop: continue the selected session in a new background session and attach to it (asks for an optional note) |
 | Alt+N | New session from a tracker task (search + details) |
 | Alt+R | Rename selected session |
 | Alt+M | Memo: add a note to the selected task |
@@ -161,8 +161,87 @@ ports and whether it may push. Each project owns a block of 100 ports
 ```bash
 csm worktree new SET-123      # next free branch SET-123/N in <root>/<repo>/SET-123/<N>
 csm worktree new SET-123/2    # that branch (existing, on origin, or new from origin/main)
-csm worktrees                 # this project's worktrees: branch, uncommitted, unpushed
+csm worktrees                 # ticket, branch, port slot, uncommitted, unpushed, PR, tracker state,
+                              # last session, last commit, disk use, folder
+csm worktree remove SET-123/2 # remove folder and branch, only when no work is lost
+csm worktree remove _agents/NAME  # the same for a folder Claude Code's worktree hook made
+csm worktree up [SET-123/2]   # lend a free port slot for its servers, write it into its env files
+csm worktree down [SET-123/2] # give the slot back when the servers stop
+csm worktree db [SET-123/2] [--create]  # own database names + Redis DB number; --create makes them
+csm worktree next [SET-123/2] # next round: move the folder to SET-123/3, new branch from origin/main
 ```
+
+Without `TICKET/N` these act on the worktree you are in. Below its table,
+`csm worktrees` offers the worktrees that are ready to go: ticket closed in the
+tracker, work merged (a merged PR, or every commit already on origin's main),
+nothing `remove` would lose, and no session or commit for 14 days. It only
+prints the `csm worktree remove` lines; removing stays a person's call.
+
+**Port slots.** The five slots of a project's block (`csm ports`) are lent only
+while a worktree runs servers, so kept worktrees never block them. `up` takes the
+first slot that is not lent, not in use (`ss -ltn`) and not hand-picked by a
+worktree that never had a lease, and rewrites the services the worktree runs
+itself from main's port (or an older slot's) to the slot's: web +0, api +1,
+web_test +2, api_test +3 by default; set `"worktree": {"ports": {...}}` in the
+profile for other services (+4..+9). Docker services (postgres, redis, mail, ...)
+stay on main's ports. Leases live in `~/.claude/csm/slots.json`; `remove`
+releases them and `next` carries them over. The session-start hook tells an agent
+in a worktree its slot, or to run `csm worktree up` first.
+
+**Databases.** `csm worktree db` gives the worktree its own database names
+(`<name>_<ticket>_<n>`, for local servers only; `PROD_`/`STAGING_` keys and
+production/staging files are never touched) and a Redis DB number (1-15, 0 stays
+main's) in `REDIS_DB` keys and local `redis://` URLs. `--create` makes the missing
+databases, empty, inside the Docker container that publishes their port (no
+client on the host; the password goes by variable name, never on a command line).
+Set `"worktree": {"database": true, "redis": true}` in the profile to have
+`csm worktree new` do the renaming by itself.
+
+**Next round.** `csm worktree next` refuses with uncommitted files, commits that
+are not pushed or merged, or another process working in the folder; otherwise it
+moves the folder to `TICKET/N+1` (node_modules, env files, database names and the
+slot stay) and starts branch `TICKET/N+1` from fresh origin/main.
+
+**Claude Code's own worktrees.** With these hooks in `~/.claude/settings.json`,
+`claude -w NAME`, the `EnterWorktree` tool, background-session isolation and
+subagents with `isolation: worktree` get their folder from csm, outside the repo:
+
+```json
+"WorktreeCreate": [{"hooks": [{"type": "command", "command": "python3 ~/.claude/bin/cc-sessions worktree hook", "timeout": 120}]}],
+"WorktreeRemove": [{"hooks": [{"type": "command", "command": "python3 ~/.claude/bin/cc-sessions worktree hook", "timeout": 60}]}],
+"SubagentStop":   [{"hooks": [{"type": "command", "command": "python3 ~/.claude/bin/cc-sessions worktree hook", "timeout": 60}]}]
+```
+
+A name like `SET-123` or `SET-123/2` is the ticket's own worktree. So is any
+name a session picks when the session itself is named `SET-123/2.005: ...`
+(csm's names): Claude Code moves a background session in a main checkout into a
+worktree before its first edit, and this way every session of a chain and every
+pipeline stage lands in the one folder `SET-123/2`. If the main checkout itself
+is on branch `SET-123/2`, the hook refuses (no worktree can hold that branch) and
+says to switch the main checkout back to main. Subagents (`agent-<id>`) and
+sessions without a ticket name get `<root>/<repo>/_agents/<name>` on branch
+`worktree-<name>`, from fresh origin/main (or local HEAD with Claude Code's
+`worktree.baseRef: "head"`). A hop starts its successor in the worktree the
+session worked in, so it never has to enter the folder by path (Claude Code
+stops that with a permission prompt). Claude Code refuses `claude rm` for a
+session in a hook-made worktree until the folder is gone: `csm worktree remove
+_agents/NAME` removes one under the same no-lost-work checks.
+Outside git the hook refuses, so the session edits in place. Claude Code keeps
+hook-made subagent worktrees and never sends WorktreeRemove for them, so
+SubagentStop removes the agent's folder when no work would be lost (never the
+folder the main session itself works in). WorktreeRemove removes an `_agents`
+folder under the same checks (exit 1 keeps it, and Claude Code says why) and
+always keeps a ticket's worktree, also with exit 1 and the reason
+(`csm worktree remove` is its only way out).
+
+`csm worktree remove` refuses while the worktree holds work that exists nowhere
+else: uncommitted or untracked files, git-ignored files made only there (for
+example a new `.env.local`), commits that exist only on its branch, and commits
+on a detached HEAD. `--discard` drops the files; it never overrides the commit
+checks. Not counted: whole ignored folders that the main checkout has too
+(`node_modules`, build output) and the `.env*` files copied from the main
+checkout (they hold the slot ports); a new ignored folder (say an agent's `out/`)
+counts as work.
 
 The root defaults to `~/.claude/worktrees`; set `"worktrees": {"root": "..."}`
 in csm.json to keep worktrees outside every IDE project (IDE file watchers
@@ -197,19 +276,25 @@ transcript and, if `--handoff` is given, also the handoff doc, then continue.
 ```bash
 csm run "SET-123/1.001: Long job" "Do the long job"   # start a background session, attach to it here
 csm hop --bg --handoff HANDOFF.md                      # inside a session: start the next one, end this one
-csm attach SET-123                                      # open a ticket's chain in any terminal
+csm attach SET-123/1                                    # open a chain (TICKET/N) in any terminal
 csm resume SET-123                                      # after /exit in an old tab: continue that session
                                                         # in the background (same conversation, id, name), attach
 ```
 
 `csm hop --bg` starts the next session as a Claude Code background session
-(`claude --bg`, same folder, bumped name, `--permission-mode auto` or `--mode X`)
+(`claude --bg`, the folder the session started in, bumped name, `--permission-mode auto` or `--mode X`)
 whose first line reads `──── hop: SET-123/1.003 → SET-123/1.004 at HH:MM ────`,
 then ends the session that hops: a background session with `claude stop`, a
 terminal session with SIGTERM (both run the SessionEnd hooks). `csm attach`
 attaches the terminal (`claude attach`) to the newest live session of the chain
-and re-attaches to each successor. Needs a Claude Code version with background
-sessions (`claude --bg`, `claude agents --json`).
+(`csm new`, `csm run` and `csm resume` open exactly the session they started)
+and after each hop to that session's own successor (the bumped name), never to
+another session of the ticket. A terminal tab where plain `claude` hopped
+follows its own `TICKET/N`, so parallel worktree chains of one ticket stay
+apart. `csm run` needs a `TICKET/N.S: Title` name. In a grind chain the
+round-end hop waits only for running subagents and workflows; background
+shells, monitors and teammates don't hold it back. Needs a Claude Code version
+with background sessions (`claude --bg`, `claude agents --json`).
 
 Leaving an attached session: `/exit` ends it (`claude stop`, then `claude rm`
 so it leaves the agent list; a session in a git worktree is only stopped,
@@ -223,8 +308,10 @@ The `/hop` skill does three things in the current session before hopping:
 1. Updates READMEs, plan files, docs, and comments to reflect the whole session.
 2. Writes a detailed handoff doc (goal, state, next steps, required reading,
    files, commands, decisions, user feedback, gotchas, live state).
-3. Runs `csm hop --dry-run --handoff <doc>` and replies with only the command
-   line to paste (also copied to the clipboard if configured).
+3. Runs `csm hop --bg --handoff <doc>`: the next session starts by itself and
+   this one ends. `/hop manual` runs `csm hop --dry-run` instead and replies
+   with only the command line to paste (also copied to the clipboard if
+   configured). It waits first while subagents or workflows still run.
 
 **Ask at 88%:** the optional `mods/hop-prompt` plugin asks once per session
 whether to hop when context reaches 88%, and lets you type a note for the next
@@ -248,6 +335,12 @@ csm pipeline status SET-123      # stages, verdicts, current session (no ticket:
 csm attach SET-123                # follow the stage sessions in a terminal
 ```
 
+Started from a main checkout, the pipeline runs every stage in the ticket's
+worktree (made when missing; the newest `TICKET/N` when one exists), so review and
+QA read the developer's changes. It refuses when the main checkout is on the
+ticket's branch, and stays in place where the repo sets Claude Code's
+`worktree.bgIsolation: "none"`.
+
 `start` makes the state folder `~/.claude/csm/pipelines/<repo>/<TICKET>/`
 (`state.json`, `goal.md`, one report and one prompt file per stage) and starts
 the first stage as a background session named `SET-123/2.001: Add saved searches to the API [plan]`
@@ -260,10 +353,19 @@ plan -> plan-check -> develop -> review -> qa -> handoff
          plan
 ```
 
+Stage sessions never hop (only the stage's own session can advance the
+pipeline); one whose context runs low reports `VERDICT: blocked`. A `next` from
+any other session does nothing and sends a desktop notice. A `start` whose first
+stage could not launch can simply be run again.
+
 Each stage session writes its report (first line `VERDICT: done|redo|blocked`,
 plus the headings its stage requires), then runs `csm pipeline next` as its last
 action. `next` decides only from files: the report must exist, start with a valid
-verdict and contain the required headings, or the stage counts as blocked. It then
+verdict and contain the required headings, or the stage counts as blocked. A QA
+report must also prove itself: under Results every command as a fenced block
+(`$ command`, its real output, `exit N`), and for `VERDICT: done` at least the test
+suite and the build, all `exit 0`, plus coverage percentages under Coverage;
+without them `next` stops the chain as blocked. It then
 starts the next stage (session number + 1, stage name in brackets) and ends the
 current session. A blocked stage, a bad report or a guard (3 plan rounds, 3 develop
 rounds, 12 stage sessions; see `PIPELINE` in `csm_pipeline.py`) stops the chain:

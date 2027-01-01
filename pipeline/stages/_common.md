@@ -7,6 +7,7 @@
 - Only files count. The next stage is decided from your report file, never from what you say in chat. A claim without proof (a command and its output, a file:line, a test name and its result) counts as not done.
 - Never run `lint --fix`, formatters or anything that rewrites files you did not mean to change. Never push, never open pull requests, never change other branches. Commit only if the project's CLAUDE.md allows commits.
 - If you cannot finish without a decision only the owner can make, or something is broken outside your stage, write `VERDICT: blocked` and say exactly what is needed.
+- Do not hop (no /hop, no `csm hop`), even when a context note asks for it: only this session can advance the pipeline. If your context runs low, write the report with `VERDICT: blocked`, say what is left, and run the last step.
 
 ## Report
 

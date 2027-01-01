@@ -59,7 +59,18 @@ class RoundHop(unittest.TestCase):
     def test_no_hop_while_subagents_run(self):
         self.check()
         self.log.write_text(LOG.format(extra="- 2026-12-31 01:30 step 1 done"))
-        self.assertEqual(self.check(busy=[{"id": "x"}]), "")
+        self.assertEqual(self.check(busy=[{"id": "x", "type": "subagent", "status": "running"}]), "")
+        self.assertEqual(self.check(busy=[{"id": "w", "type": "workflow", "status": "running"}]), "")
+
+    def test_background_shells_and_monitors_do_not_block_the_hop(self):
+        # a dev server, a watcher or a Monitor runs all session long: only subagents and
+        # workflows (their results would be lost) hold the hop back, as in context-hop.sh
+        self.check()
+        self.log.write_text(LOG.format(extra="- 2026-12-31 01:30 step 1 done"))
+        busy = [{"id": "s", "type": "shell", "status": "running"},
+                {"id": "m", "type": "monitor", "status": "running"},
+                {"id": "a", "type": "subagent", "status": "completed"}]
+        self.assertEqual(json.loads(self.check(busy=busy))["decision"], "block")
 
     def test_sessions_outside_a_grind_chain_are_left_alone(self):
         self.log.write_text(LOG.format(extra="- 2026-12-31 01:30 step 1 done"))

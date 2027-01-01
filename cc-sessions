@@ -19,8 +19,13 @@ Usage:
     cc-sessions worktree new TICKET[/N] [DIR]  Make the git worktree for branch TICKET/N
                                              (outside every IDE project, .env files copied)
     cc-sessions worktrees [DIR]              List a project's worktrees and their unsaved work
-    cc-sessions worktree remove TICKET/N [DIR] [--discard]
+    cc-sessions worktree remove TICKET/N|_agents/NAME [DIR] [--discard]
                                              Remove a worktree and its branch when no work is lost
+    cc-sessions worktree up|down [TICKET/N]  Lend / give back a port slot for the worktree's servers
+    cc-sessions worktree db [TICKET/N] [--create]
+                                             Own database names + Redis DB number (--create: make them)
+    cc-sessions worktree next [TICKET/N]     Next round: move the folder to TICKET/N+1, new branch
+    cc-sessions worktree hook                Claude Code's WorktreeCreate/WorktreeRemove/SubagentStop hook
     cc-sessions hop --bg [--handoff F]       Start the next session in the background, then stop
                                              this one (automatic hop; --mode sets its permission mode)
     cc-sessions attach TICKET[/N]            Open a ticket's newest session in this terminal (claude
@@ -48,6 +53,7 @@ Config: ~/.claude/csm.json (or $CSM_CONFIG). See `cc-sessions config`.
 
 import json, sys, os, re, time, subprocess, pathlib, shlex, shutil, curses, signal, hashlib
 import fcntl, struct, termios, threading
+import urllib.parse
 from collections import defaultdict
 from datetime import datetime, timezone
 
@@ -271,7 +277,7 @@ def extract_task_key(title):
 # context arrive when the picker's background pass parses it in full.
 
 SESSION_CACHE_FILE = CLAUDE_DIR / "csm-cache" / "sessions.json"
-_SESSION_CACHE_VERSION = 1
+_SESSION_CACHE_VERSION = 2  # 2: start_cwd
 _LITE_BUF = 65536           # head and tail read size, as in the Agent SDK's session list
 _LITE_MAX_TAIL = 4 << 20    # grow the tail up to this until it holds a message
 _CHECK_LEN = 4096           # bytes compared before the offset to spot a rewrite
@@ -283,7 +289,7 @@ def _new_totals():
     return {'custom_title': None, 'ai_title': None, 'session_id': None,
             'first_user_msg': None, 'last_user_msg': None, 'last_prompt': None,
             'first_ts': None, 'last_ts': None, 'last_any_ts': None,
-            'cwd': None, 'branch': None, 'msg_count': 0, 'peak_ctx': 0, 'ctx': 0,
+            'cwd': None, 'start_cwd': None, 'branch': None, 'msg_count': 0, 'peak_ctx': 0, 'ctx': 0,
             'records': 0}
 
 
@@ -320,6 +326,8 @@ def _feed(tot, d):
         tot['branch'] = d['gitBranch']
     if d.get('cwd'):
         tot['cwd'] = d['cwd']
+        if not tot['start_cwd']:  # where it started: hop, resume and the picker start there
+            tot['start_cwd'] = d['cwd']
     if t == 'user':
         tot['msg_count'] += 1
         if ts:
@@ -422,6 +430,7 @@ def _session_row(path, proj_name, tot, complete):
         'task_key': extract_task_key(title),
         'project': proj_name,
         'cwd': tot['cwd'],
+        'start_cwd': tot['start_cwd'] or tot['cwd'],
         'branch': tot['branch'],
         'first_ts': tot['first_ts'],
         'last_ts': tot['last_ts'] or tot['last_any_ts'],
@@ -470,7 +479,7 @@ class SessionCache:
             self.dirty = False
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = self.path.with_name(f"{self.path.name}.{os.getpid()}.tmp")
+            tmp = self.path.with_name(f"{self.path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
             tmp.write_text(data)
             os.replace(tmp, self.path)
         except OSError:
@@ -583,7 +592,7 @@ def scan_transcripts():
 def group_sessions(sessions):
     groups = defaultdict(list)
     for s in sessions:
-        key = s['task_key'] or f"(misc · {proj_label(s.get('project', ''))})"
+        key = s['task_key'] or f"(misc · {_session_label(s)})"
         groups[key].append(s)
     for key in groups:
         groups[key].sort(key=lambda s: s.get('last_ts') or '', reverse=True)
@@ -618,6 +627,30 @@ def fmt_ts(ts_str):
         return "now"
     except Exception:
         return ts_str[:10] if len(ts_str) >= 10 else ts_str
+
+
+_LABELS = {}
+
+
+def _session_label(s):
+    """The project a session belongs to: a worktree session -> its repo, else the folder's profile
+    name or folder name; the transcript folder name only when the session has no folder."""
+    start = s.get('start_cwd') or s.get('cwd') or ''
+    key = (start, s.get('project', ''))
+    if key not in _LABELS:
+        _LABELS[key] = _folder_label(start) or proj_label(s.get('project', ''))
+    return _LABELS[key]
+
+
+def _folder_label(path):
+    if not path:
+        return None
+    path = os.path.normpath(path)
+    root = os.path.normpath(_worktree_root())
+    if path.startswith(root + os.sep):
+        return path[len(root) + 1:].split(os.sep)[0]
+    entry = folder_for(path)
+    return _project_name(entry) if entry else os.path.basename(path)
 
 
 def proj_label(name):
@@ -709,8 +742,26 @@ def _term_width():
 def _filter_scope(sessions, scope):
     if scope == 'all':
         return sessions
-    cwd = os.getcwd()
-    return [s for s in sessions if (s.get('cwd') or '').startswith(cwd)]
+    prefixes = _scope_prefixes(os.getcwd())
+
+    def under(path):
+        return any(path == pre or path.startswith(pre + os.sep) for pre in prefixes)
+    return [s for s in sessions if under(s.get('start_cwd') or '') or under(s.get('cwd') or '')]
+
+
+_SCOPE_PREFIXES = {}
+
+
+def _scope_prefixes(cwd):
+    """Folders whose sessions belong to cwd: cwd itself, and when cwd is in a main checkout, every
+    worktree of that repo (<worktree root>/<repo>/...)."""
+    if cwd not in _SCOPE_PREFIXES:
+        prefixes = [cwd.rstrip(os.sep) or os.sep]
+        top = _git(cwd, "rev-parse", "--show-toplevel").stdout.strip()
+        if top and not worktree_info(top):
+            prefixes.append(os.path.join(_worktree_root(), os.path.basename(top)))
+        _SCOPE_PREFIXES[cwd] = prefixes
+    return _SCOPE_PREFIXES[cwd]
 
 
 VIEWS = [
@@ -729,7 +780,7 @@ def _header_row(text):
 
 def _session_text(s):
     """What type-to-search matches a session on."""
-    return f"{s.get('title') or ''} {proj_label(s.get('project', ''))}"
+    return f"{s.get('title') or ''} {_session_label(s)}"
 
 
 def _build_rows(sessions, scope, view_idx, expanded=(), query=''):
@@ -754,7 +805,7 @@ def _build_rows(sessions, scope, view_idx, expanded=(), query=''):
 
         for s in filtered:
             title = s.get('title') or '???'
-            proj = proj_label(s.get('project', ''))
+            proj = _session_label(s)
             ctx = s.get('ctx_tokens', 0)
 
             if s.get('renamed'):
@@ -782,13 +833,13 @@ def _build_rows(sessions, scope, view_idx, expanded=(), query=''):
 
         if sort_mode == 'alpha':
             def proj_then_alpha(kv):
-                proj = proj_label(kv[1][0].get('project', ''))
+                proj = _session_label(kv[1][0])
                 return (proj.lower(), kv[0].lower())
             groups = sorted(groups, key=proj_then_alpha)
 
         by_project = {}
         for task_key, slist in groups:
-            proj = proj_label(slist[0].get('project', ''))
+            proj = _session_label(slist[0])
             by_project.setdefault(proj, []).append((task_key, slist))
 
         for proj, proj_groups in by_project.items():
@@ -2016,6 +2067,7 @@ def cmd_pick():
     finally:
         stop_evt.set()
         state['wake'].set()
+        worker.join(timeout=2)
         _save_open_groups(state['expanded'])
         cache.save()
 
@@ -2023,16 +2075,25 @@ def cmd_pick():
         return
     if selected.get('new_title'):
         _start_new(selected['new_title'])
+        return
     if selected.get('hop'):
         src = selected['hop']
-        cwd = src.get('cwd', '')
+        cwd = _hop_folder(src)
         print(f"{C_BOLD}Hopping:{C_RESET} {src.get('title')} → {_bump_version(src.get('title') or 'Untitled')}")
         if cwd and os.path.isdir(cwd):
             os.chdir(cwd)
-        _hop_session(src, message=selected.get('message'))
+        if _foreground():
+            _hop_session(src, message=selected.get('message'))  # replaces this process
+            return
+        new = _hop_session(src, message=selected.get('message'), background=True)
+        cmd_attach(_chain_prefix(_bump_version(src.get('title') or 'Untitled')), first=new)
+        return
+    if not _foreground():  # like csm resume: background + attach, so its hops stay in this tab
+        _resume_session(selected)
+        return
 
     sid = selected['session_id']
-    cwd = selected.get('cwd', '')
+    cwd = _start_folder(selected)
     print(f"{C_BOLD}Resuming:{C_RESET} {selected.get('title', sid)}")
     print(f"{C_DIM}  session: {sid}{C_RESET}")
     if cwd:
@@ -2106,7 +2167,20 @@ def cmd_hook():
         entry = folder_for(cwd) if cwd else None
         if entry:
             try:
-                print(profile_summary(resolve_profile(entry)) + '\n')
+                prof = resolve_profile(entry)
+                print(profile_summary(prof))
+                wt = worktree_info(cwd)
+                if wt and prof.get("ports"):
+                    lent = _lent_slot(os.path.realpath(wt["main"]), wt["path"])
+                    if lent:
+                        a = prof["ports"]["worktrees"][lent - 1][0]
+                        print(f"  worktree slot {lent} lent: " + ", ".join(
+                            f"{k} {a + off}" for k, (_, off) in _slot_services(entry).items())
+                            + " (main's ports above are the main checkout's; Docker services stay shared)")
+                    else:
+                        print("  worktree: no port slot lent; run `csm worktree up` before starting servers, "
+                              "`csm worktree down` after")
+                print()
             except Exception as e:  # a broken profile must not break session start
                 print(f"Project profile: unreadable ({e}); run `csm profile --check`.\n")
         result = {}
@@ -2405,8 +2479,8 @@ def _cache_path(conn):
 
 
 def _cache_put(conn, tasks):
-    if not tasks:
-        return
+    """Merge tasks into the connection's cache and stamp it (also with none: a refresh that found
+    nothing or failed waits for the next interval)."""
     path = _cache_path(conn)
     try:
         data = json.loads(path.read_text()) if path.exists() else {}
@@ -2549,10 +2623,17 @@ def cmd_connections():
 #   notes       {"meetings": PATH, "bugs": PATH, ...}; relative to the top-level "vault"
 #   ports       {"block": N, "extra": {"otel_grpc": 40}}; see the "ports" config
 #   git         {"push": false, "changelogs_in_git": true}
+#   worktree    {"ports": {"web": 0, "api": 1, "web_test": 2, "api_test": 3}, "database": true,
+#               "redis": true}: the recipe for a git worktree. ports = which port-block
+#               services a worktree runs itself, at which offset of its lent slot (default:
+#               these four, when the block has them; Docker services stay on main's ports);
+#               database / redis = `csm worktree new` gives the worktree its own database names
+#               and Redis DB number in its env files (default false; `csm worktree db` any time)
 #
 # Top level: "vault" (notes root), "me" ({"github": LOGIN, "git_emails": [...]}).
 
-PROFILE_KEYS = {'path', 'name', 'connection', 'scope', 'chat', 'notes', 'ports', 'git'}
+PROFILE_KEYS = {'path', 'name', 'connection', 'scope', 'chat', 'notes', 'ports', 'git', 'worktree'}
+WORKTREE_KEYS = {'ports', 'database', 'redis'}
 GIT_KEYS = {'push': False, 'changelogs_in_git': True}
 PORTS_FILE = '.env.ports'
 
@@ -2693,6 +2774,24 @@ def check_profiles():
                     problems.append(f"{where}: ports.extra.{k} and .{seen[o]} share offset {o}")
                 else:
                     seen[o] = k
+        wt = e.get("worktree")
+        if wt is not None:
+            if not isinstance(wt, dict) or set(wt) - WORKTREE_KEYS:
+                problems.append(f"{where}: worktree takes only {', '.join(sorted(WORKTREE_KEYS))}")
+            else:
+                for k in ("database", "redis"):
+                    if k in wt and not isinstance(wt[k], bool):
+                        problems.append(f"{where}: worktree.{k} must be true or false")
+                wp = wt.get("ports")
+                svc = set(project_ports(e))
+                if wp is not None and not (isinstance(wp, dict) and all(
+                        isinstance(o, int) and not isinstance(o, bool) and 0 <= o < pc["worktree_size"]
+                        for o in wp.values()) and len(set(wp.values())) == len(wp)):
+                    problems.append(f"{where}: worktree.ports maps services to different offsets "
+                                    f"0 to {pc['worktree_size'] - 1}")
+                elif wp and set(wp) - svc:
+                    problems.append(f"{where}: worktree.ports names {', '.join(sorted(set(wp) - svc))}, "
+                                    f"not in its port block")
         for k, v in (e.get("git") or {}).items():
             if k not in GIT_KEYS:
                 problems.append(f"{where}: unknown git key {k!r}")
@@ -2878,67 +2977,121 @@ def _copy_env_files(repo, dest):
     return copied
 
 
-def cmd_worktree_new(args):
-    """csm worktree new TICKET[/N] [DIR]: the worktree folder for branch TICKET/N (next free N
-    when not given; the ticket's newest folder when one exists)."""
-    rest = [a for a in args if not a.startswith('--')]
-    m = re.match(r'^([A-Za-z][A-Za-z0-9]*-\d+)(?:/(\d+))?$', rest[0].strip()) if rest else None
-    if not m:
-        print("Usage: csm worktree new TICKET[/N] [DIR]   e.g. csm worktree new SET-123", file=sys.stderr)
-        sys.exit(1)
-    ticket, ns = m.group(1), m.group(2)
-    target = os.path.abspath(os.path.expanduser(rest[1])) if len(rest) > 1 else os.getcwd()
-    entry = folder_for(target)
-    if not entry:
-        print(f"No project profile for {target} (see `csm profile --all`).", file=sys.stderr)
-        sys.exit(1)
-    repo = os.path.realpath(os.path.expanduser(entry["path"]))
-    ticket_dir = pathlib.Path(_worktree_root(), os.path.basename(repo), ticket)
-    if ns is None:
-        have = sorted((int(d.name) for d in ticket_dir.glob("*") if d.name.isdigit() and worktree_info(d)),
-                      reverse=True)
-        if have:
-            print(f"Worktree already there: {ticket_dir / str(have[0])} "
-                  f"(branch {ticket}/{have[0]}; a new round: csm worktree new {ticket}/{have[0] + 1})")
-            return
-    for ref in (f"refs/heads/{ticket}", f"refs/remotes/origin/{ticket}"):
-        if _ref_exists(repo, ref):
-            print(f"csm: branch {ticket} exists, and git cannot add {ticket}/N next to it. "
-                  f"Work on {ticket} itself, or rename it first.", file=sys.stderr)
-            sys.exit(1)
-    _git(repo, "fetch", "-q", "origin")
-    ns = int(ns) if ns else _next_namespace(repo, ticket)
-    branch, path = f"{ticket}/{ns}", ticket_dir / str(ns)
-    if worktree_info(path):
-        print(f"Worktree already there: {path} (branch {branch})")
-        return
+def _add_worktree(repo, path, branch, base=None):
+    """git worktree add for branch at path: the local branch as it is, else a new branch from
+    origin/<branch>, else from base (default: fresh origin/main), never tracking it.
+    Returns (source, error sentence or '')."""
     if _ref_exists(repo, f"refs/heads/{branch}"):
         r, source = _git(repo, "worktree", "add", str(path), branch), "existing branch"
     elif _ref_exists(repo, f"refs/remotes/origin/{branch}"):
         r, source = _git(repo, "worktree", "add", "--no-track", "-b", branch, str(path),
                          f"origin/{branch}"), f"origin/{branch}"
     else:
-        base = _base_ref(repo)
+        base = base or _base_ref(repo)
         r, source = _git(repo, "worktree", "add", "--no-track", "-b", branch, str(path), base), base
-    if r.returncode != 0:
-        print(f"csm: git worktree add failed: {r.stderr.strip()}", file=sys.stderr)
+    return source, (f"git worktree add failed: {r.stderr.strip()}" if r.returncode != 0 else '')
+
+
+def _ticket_worktree(repo, ticket, ns=None):
+    """The worktree folder for branch TICKET/N of repo, made when missing (next free N when ns is
+    None; then the ticket's newest folder when one exists). Returns (info, error sentence):
+    info = {"path", "branch", "ns", "made": bool, "source", "copied", "hint"}."""
+    ticket_dir = pathlib.Path(_worktree_root(), os.path.basename(repo), ticket)
+    if ns is None:
+        have = sorted((int(d.name) for d in ticket_dir.glob("*") if d.name.isdigit() and worktree_info(d)),
+                      reverse=True)
+        if have:
+            return {"path": ticket_dir / str(have[0]), "branch": f"{ticket}/{have[0]}", "ns": have[0],
+                    "made": False, "hint": f"a new round: csm worktree next {ticket}/{have[0]}"}, ''
+    for ref in (f"refs/heads/{ticket}", f"refs/remotes/origin/{ticket}"):
+        if _ref_exists(repo, ref):
+            return None, (f"branch {ticket} exists, and git cannot add {ticket}/N next to it. "
+                          f"Work on {ticket} itself, or rename it first.")
+    if not (ns and worktree_info(ticket_dir / str(int(ns)))):  # an existing folder needs no fetch
+        _fetch(repo)
+    ns = int(ns) if ns else _next_namespace(repo, ticket)
+    branch, path = f"{ticket}/{ns}", ticket_dir / str(ns)
+    info = worktree_info(path)
+    if info:
+        if os.path.realpath(info["main"]) != os.path.realpath(repo):
+            return None, f"{path} is a worktree of {info['main']}, not of {repo}"
+        return {"path": path, "branch": branch, "ns": ns, "made": False, "hint": ''}, ''
+    source, err = _add_worktree(repo, path, branch)
+    if err:
+        return None, err
+    return {"path": path, "branch": branch, "ns": ns, "made": True, "source": source,
+            "copied": _copy_env_files(repo, path)}, ''
+
+
+def cmd_worktree_new(args):
+    """csm worktree new TICKET[/N] [DIR]: the worktree folder for branch TICKET/N (next free N
+    when not given; the ticket's newest folder when one exists)."""
+    rest = [a for a in args if not a.startswith('--')]
+    m = _TICKET_SPEC_RE.match(rest[0].strip()) if rest else None
+    if not m:
+        print("Usage: csm worktree new TICKET[/N] [DIR]   e.g. csm worktree new SET-123", file=sys.stderr)
         sys.exit(1)
-    copied = _copy_env_files(repo, path)
-    print(f"Worktree: {path}")
-    print(f"Branch:   {branch} (from {source})")
-    print(f"Copied:   {', '.join(copied) if copied else 'no .env files'}")
-    print(f"Session:  {ticket}/{ns}.001")
-    print(f"Start:    cd {shlex.quote(str(path))} && csm new {ticket}/{ns}")
+    ticket = m.group(1)
+    target = os.path.abspath(os.path.expanduser(rest[1])) if len(rest) > 1 else os.getcwd()
+    entry = folder_for(target)
+    if not entry:
+        print(f"No project profile for {target} (see `csm profile --all`).", file=sys.stderr)
+        sys.exit(1)
+    repo = os.path.realpath(os.path.expanduser(entry["path"]))
+    wt, err = _ticket_worktree(repo, ticket, m.group(2))
+    if err:
+        print(f"csm: {err}", file=sys.stderr)
+        sys.exit(1)
+    if not wt["made"]:
+        print(f"Worktree already there: {wt['path']} (branch {wt['branch']}"
+              f"{'; ' + wt['hint'] if wt['hint'] else ''})")
+        return
+    print(f"Worktree: {wt['path']}")
+    print(f"Branch:   {wt['branch']} (from {wt['source']})")
+    print(f"Copied:   {', '.join(wt['copied']) if wt['copied'] else 'no .env files'}")
+    recipe = entry.get("worktree") or {}
+    if recipe.get("database") or recipe.get("redis"):
+        changed, redis_n, dbs = _setup_worktree_data(repo, wt["path"], wt["branch"],
+                                                     bool(recipe.get("database")), bool(recipe.get("redis")))
+        _print_data_setup(changed, redis_n, dbs)
+        if dbs:
+            print("          create them (empty): csm worktree db --create")
+    print(f"Session:  {ticket}/{wt['ns']}.001")
+    print(f"Ports:    csm worktree up before starting servers (lends a port slot)")
+    print(f"Start:    cd {shlex.quote(str(wt['path']))} && csm new {ticket}/{wt['ns']}")
+
+
+def _ignored_work(path, repo):
+    """Git-ignored files in a worktree that `git worktree remove` would delete and that exist
+    nowhere else. Not counted: whole ignored folders that the main checkout has too
+    (node_modules, build output: made again by an install or build) and env files that
+    `csm worktree new` copied from the main checkout (agents write their slot ports into
+    those, by the rules). A new ignored folder (an agent's out/ or reports/) is work."""
+    out = _git(path, "status", "--porcelain", "--ignored").stdout.splitlines()
+    work = []
+    for line in out:
+        if not line.startswith("!! "):
+            continue
+        rel = line[3:].strip().strip('"')
+        if rel.endswith("/") and os.path.isdir(os.path.join(repo, rel)):
+            continue
+        if os.path.basename(rel).startswith(".env") and os.path.isfile(os.path.join(repo, rel)):
+            continue
+        work.append(rel)
+    return work
 
 
 def cmd_worktree_remove(args):
-    """csm worktree remove TICKET/N [DIR] [--discard]: remove the worktree folder and its branch,
-    but only when no work is lost: no uncommitted files (--discard drops them) and no commits
-    that exist only on that branch (pushed or merged commits are fine; this check has no override)."""
+    """csm worktree remove TICKET/N|_agents/NAME [DIR] [--discard]: remove the worktree folder
+    and its branch, but only when no work is lost: no uncommitted files (--discard drops them)
+    and no commits that exist only on that branch (pushed or merged commits are fine; this check
+    has no override). _agents/NAME: a folder the WorktreeCreate hook made for Claude Code."""
     rest = [a for a in args if not a.startswith('--')]
-    m = re.match(r'^([A-Za-z][A-Za-z0-9]*-\d+)/(\d+)$', rest[0].strip()) if rest else None
-    if not m:
-        print("Usage: csm worktree remove TICKET/N [DIR] [--discard]", file=sys.stderr)
+    spec = rest[0].strip() if rest else ''
+    m = re.match(r'^([A-Za-z][A-Za-z0-9]*-\d+)/(\d+)$', spec)
+    agent = re.match(rf'^{AGENTS_FOLDER}/([A-Za-z0-9._-]+)$', spec)
+    if not (m or agent) or spec.endswith(("/.", "/..")):
+        print("Usage: csm worktree remove TICKET/N|_agents/NAME [DIR] [--discard]", file=sys.stderr)
         sys.exit(1)
     target = os.path.abspath(os.path.expanduser(rest[1])) if len(rest) > 1 else os.getcwd()
     entry = folder_for(target)
@@ -2946,70 +3099,945 @@ def cmd_worktree_remove(args):
         print(f"No project profile for {target}.", file=sys.stderr)
         sys.exit(1)
     repo = os.path.realpath(os.path.expanduser(entry["path"]))
-    branch = f"{m.group(1)}/{m.group(2)}"
-    path = pathlib.Path(_worktree_root(), os.path.basename(repo), m.group(1), m.group(2))
+    path = pathlib.Path(_worktree_root(), os.path.basename(repo), *spec.split("/"))
     info = worktree_info(path)
     if not info or os.path.realpath(info["main"]) != repo:
         print(f"csm: {path} is not a worktree of {repo}", file=sys.stderr)
         sys.exit(1)
-    dirty = [x[3:] for x in _git(path, "status", "--porcelain").stdout.splitlines() if x]
-    if dirty and '--discard' not in args:
-        print(f"csm: not removed, {len(dirty)} uncommitted file(s) in {path}: {', '.join(dirty[:10])}"
-              f"{' ...' if len(dirty) > 10 else ''}  (commit them, or --discard to drop them)", file=sys.stderr)
+    branch = spec if m else info["branch"]
+    dirty, refusal = _lost_work(repo, path, branch, discard='--discard' in args)
+    if refusal:
+        print(f"csm: not removed, {refusal}", file=sys.stderr)
         sys.exit(1)
-    if _ref_exists(repo, f"refs/heads/{branch}"):
-        only = _git(repo, "rev-list", "--count", branch, "--not", f"--exclude={branch}",
-                    "--branches", "--remotes").stdout.strip()
-        if only not in ("", "0"):
-            print(f"csm: not removed, {only} commit(s) exist only on {branch}; push or merge them first.",
-                  file=sys.stderr)
-            sys.exit(1)
-    r = _git(repo, "worktree", "remove", *(["--force"] if dirty else []), str(path))
-    if r.returncode != 0:
-        print(f"csm: git worktree remove failed: {r.stderr.strip()}", file=sys.stderr)
+    err = _drop_worktree(repo, path, branch, force=bool(dirty))
+    if err:
+        print(f"csm: {err}", file=sys.stderr)
         sys.exit(1)
-    if _ref_exists(repo, f"refs/heads/{branch}"):
-        _git(repo, "branch", "-D", branch)  # safe: its commits are on another branch or the remote
-    for d in (path.parent, path.parent.parent):  # ticket and repo folders, once empty
-        try:
-            d.rmdir()
-        except OSError:
-            break
     print(f"Removed worktree {path} and branch {branch}"
           f"{f' ({len(dirty)} uncommitted file(s) dropped)' if dirty else ''}")
 
 
+def _lost_work(repo, path, branch, discard=False):
+    """(uncommitted files, refusal) for removing or moving the worktree at path: refusal is the
+    sentence that says what work would be lost, or '' when none would. With discard, uncommitted
+    files are allowed (the caller drops them); commits that exist only here never are."""
+    dirty = [x[3:] for x in _git(path, "status", "--porcelain").stdout.splitlines() if x]
+    dirty += _ignored_work(path, repo)
+    if dirty and not discard:
+        return dirty, (f"{len(dirty)} uncommitted file(s) in {path}: {', '.join(dirty[:10])}"
+                       f"{' ...' if len(dirty) > 10 else ''}  (commit them, or --discard to drop them)")
+    if branch and _ref_exists(repo, f"refs/heads/{branch}"):
+        only = _git(repo, "rev-list", "--count", branch, "--not", f"--exclude={branch}",
+                    "--branches", "--remotes").stdout.strip()
+        if only not in ("", "0"):
+            return dirty, f"{only} commit(s) exist only on {branch}; push or merge them first."
+    # commits made on a detached HEAD (or another local-only ref) in this worktree
+    loose = _git(path, "rev-list", "--count", "HEAD", "--not", "--branches", "--remotes").stdout.strip()
+    if loose not in ("", "0"):
+        return dirty, (f"{loose} commit(s) in {path} are on no branch (detached HEAD); "
+                       f"put them on a branch and push it first.")
+    return dirty, ''
+
+
+def _drop_worktree(repo, path, branch, force=False):
+    """Remove a worktree that _lost_work cleared, its branch, its port slot lease and its empty
+    parent folders. Returns an error sentence, or '' on success."""
+    r = _git(repo, "worktree", "remove", *(["--force"] if force else []), str(path))
+    if r.returncode != 0:
+        return f"git worktree remove failed: {r.stderr.strip()}"
+    if branch and _ref_exists(repo, f"refs/heads/{branch}"):
+        _git(repo, "branch", "-D", branch)  # safe: _lost_work found its commits on another branch or the remote
+    _release_slot(repo, path)
+    root = os.path.realpath(_worktree_root())
+    d = pathlib.Path(path).parent
+    while os.path.realpath(d).startswith(root + os.sep):  # ticket, _agents and repo folders, once empty
+        try:
+            d.rmdir()
+        except OSError:
+            break
+        d = d.parent
+    return ''
+
+
+# Claude Code's WorktreeCreate / WorktreeRemove / SubagentStop hooks (`csm worktree hook`):
+# `claude -w NAME`, the EnterWorktree tool, background-session isolation and subagents with
+# `isolation: worktree` get their folder from csm instead of <repo>/.claude/worktrees (inside the
+# IDE project). A name like SET-123 or SET-123/2 is the ticket's own worktree (`csm worktree new`);
+# any other name is <root>/<repo>/_agents/<name> on branch worktree-<name> (Claude Code's own
+# branch name). Claude Code keeps hook-made subagent worktrees and never calls WorktreeRemove for
+# them, so SubagentStop removes the agent's clean folder itself.
+AGENTS_FOLDER = "_agents"
+AGENT_WORKTREES_FILE = CLAUDE_DIR / "csm" / "agent-worktrees.jsonl"
+_WT_NAME_RE = re.compile(r'^[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*$')
+_TICKET_SPEC_RE = re.compile(r'^([A-Za-z][A-Za-z0-9]*-\d+)(?:/(\d+))?$')
+_AGENT_WT_NAME_RE = re.compile(r'^agent-[0-9a-f]{6,}$')  # Claude Code's name for a subagent's worktree
+
+
+def _main_holds_branch(repo, ticket, ns):
+    """The refusal when the main checkout itself is on TICKET/N: git lets one folder hold a
+    branch, so no worktree can, and an isolated session on fresh origin/main would miss the
+    branch's work. '' when it is not."""
+    if _git(repo, "branch", "--show-current").stdout.strip() != f"{ticket}/{ns}":
+        return ''
+    return (f"the main checkout {repo} is on {ticket}/{ns}, so no worktree can hold that branch. "
+            f"Switch the main checkout back to main (then csm worktree new {ticket}/{ns}), or set "
+            f"\"worktree\": {{\"bgIsolation\": \"none\"}} in {repo}/.claude/settings.local.json "
+            f"to let background sessions edit it in place.")
+
+
+def _transcript_title(path):
+    """The session's name (its last custom-title record: `claude -n`, /rename) from its
+    transcript, or ''."""
+    title = ''
+    try:
+        with open(path, 'rb') as f:
+            for line in f:
+                if b'"custom-title"' not in line:
+                    continue
+                try:
+                    d = json.loads(line)
+                except ValueError:
+                    continue
+                if d.get('type') == 'custom-title' and d.get('customTitle'):
+                    title = d['customTitle']
+    except OSError:
+        pass
+    return title
+
+
+def _main_checkout(cwd):
+    """The main checkout of the git repository cwd is in (from a linked worktree too); None
+    outside git or for a bare repository."""
+    if not cwd or not os.path.isdir(cwd):
+        return None
+    r = _git(cwd, "rev-parse", "--path-format=absolute", "--git-common-dir")
+    common = r.stdout.strip()
+    if r.returncode != 0 or os.path.basename(common) != ".git":
+        return None
+    return os.path.realpath(os.path.dirname(common))
+
+
+def _fetch(repo):
+    """git fetch origin that never waits for a password prompt (hooks run with nobody to answer)."""
+    env = dict(os.environ, GIT_TERMINAL_PROMPT="0")
+    env.setdefault("GIT_SSH_COMMAND", "ssh -o BatchMode=yes")
+    try:
+        subprocess.run(["git", "-C", str(repo), "fetch", "-q", "origin"], capture_output=True, text=True,
+                       env=env, timeout=60)
+    except (OSError, subprocess.TimeoutExpired):
+        pass  # offline: work from the refs we have
+
+
+def _claude_setting(repo, *keys):
+    """A Claude Code setting by its key path, read from the user, project and local settings
+    files (a later file wins, as in Claude Code); None when no file sets it."""
+    val = None
+    for f in (CLAUDE_DIR / "settings.json", pathlib.Path(repo, ".claude", "settings.json"),
+              pathlib.Path(repo, ".claude", "settings.local.json")):
+        try:
+            d = json.loads(f.read_text())
+        except (OSError, ValueError):
+            continue
+        for k in keys:
+            d = d.get(k) if isinstance(d, dict) else None
+        if d is not None:
+            val = d
+    return val
+
+
+def _agent_worktree_path(repo, name):
+    flat = name.replace("/", "-")
+    return pathlib.Path(_worktree_root(), os.path.basename(repo), AGENTS_FOLDER, flat), f"worktree-{flat}"
+
+
+def _in_agents_folder(path):
+    parts = pathlib.PurePath(os.path.realpath(path)).parts
+    root = pathlib.PurePath(os.path.realpath(_worktree_root())).parts
+    return parts[:len(root)] == root and len(parts) > len(root) + 2 and parts[len(root) + 1] == AGENTS_FOLDER
+
+
+def _hook_worktree_create(payload):
+    """(exit code, text): the folder to print as the hook's last stdout line, or why not."""
+    cwd = payload.get("cwd") or os.getcwd()
+    name = str(payload.get("name") or "").strip()
+    repo = _main_checkout(cwd)
+    if not repo:
+        return 1, f"csm: {cwd} is not in a git repository, so no worktree (edits stay in place)"
+    if not _WT_NAME_RE.match(name) or any(p in (".", "..") for p in name.split("/")):
+        return 1, f"csm: worktree name {name!r} is not letters, digits, dots, dashes and underscores"
+    m = _TICKET_SPEC_RE.match(name)
+    if m:
+        wt, err = _ticket_worktree(repo, m.group(1), m.group(2))
+        return (1, f"csm: {err}") if err else (0, str(wt["path"]))
+    if not _AGENT_WT_NAME_RE.match(name):
+        # a session (not a subagent) isolating itself, e.g. a background session in a main
+        # checkout before its first edit: a session named TICKET/N.S gets the ticket's worktree
+        # TICKET/N, so every hop of the chain and every pipeline stage works in one folder
+        g = _parse_title(_transcript_title(payload.get("transcript_path") or "")) or {}
+        if g.get("ticket") and str(g.get("phase") or "").isdigit():
+            held = _main_holds_branch(repo, g["ticket"], str(int(g["phase"])))
+            if held:
+                return 1, f"csm: {held}"
+            wt, err = _ticket_worktree(repo, g["ticket"], str(int(g["phase"])))
+            if not err:
+                return 0, str(wt["path"])
+            print(f"csm: {err}; using an _agents folder instead", file=sys.stderr)
+    path, branch = _agent_worktree_path(repo, name)
+    info = worktree_info(path)
+    if info:
+        if os.path.realpath(info["main"]) != repo:
+            return 1, f"csm: {path} is a worktree of {info['main']}, not of {repo}"
+        return 0, str(path)  # the same name again: Claude Code resumes it on its earlier base
+    if path.exists():
+        return 1, f"csm: {path} exists and is not a git worktree; move it away first"
+    if _claude_setting(repo, "worktree", "baseRef") == "head":
+        base = _git(cwd, "rev-parse", "HEAD").stdout.strip() or None
+    else:  # "fresh", Claude Code's default: the latest origin/<default branch>
+        _fetch(repo)
+        base = None
+    path.parent.mkdir(parents=True, exist_ok=True)
+    _, err = _add_worktree(repo, path, branch, base)
+    if err:
+        return 1, f"csm: {err}"
+    _copy_env_files(repo, path)
+    AGENT_WORKTREES_FILE.parent.mkdir(parents=True, exist_ok=True)
+    with AGENT_WORKTREES_FILE.open("a") as f:
+        f.write(json.dumps({"ts": datetime.now(timezone.utc).isoformat(), "path": str(path), "repo": repo,
+                            "branch": branch, "session_id": payload.get("session_id", ""),
+                            "agent_id": payload.get("agent_id", ""), "keys": sorted(payload)}) + "\n")
+    return 0, str(path)
+
+
+def _hook_worktree_remove(payload):
+    """(exit code, text) for Claude Code's WorktreeRemove. An _agents folder goes, with its
+    branch, when no work is lost (else exit 1 keeps it, and Claude Code says so); a ticket's
+    worktree outlives its sessions and is only removed by `csm worktree remove TICKET/N`."""
+    path = payload.get("worktree_path") or ""
+    info = worktree_info(path) if path else None
+    if not info:
+        return 0, f"csm: {path} is no git worktree (any more); nothing to remove"
+    repo, top = os.path.realpath(info["main"]), info["path"]
+    if not _in_agents_folder(top):
+        # exit 1: Claude Code treats a folder left in place as a failed removal either way, and
+        # only for a non-zero exit does it show this reason instead of a generic one
+        b = info["branch"]
+        how = f"`csm worktree remove {b}`" if _TICKET_SPEC_RE.match(b) and "/" in b else "csm worktree remove"
+        return 1, f"csm: kept {top} (a ticket's worktree outlives its sessions; {how} removes it)"
+    _, refusal = _lost_work(repo, top, info["branch"])
+    if refusal:
+        return 1, f"csm: kept {top}: {refusal}"
+    err = _drop_worktree(repo, top, info["branch"])
+    return (1, f"csm: kept {top}: {err}") if err else (0, f"csm: removed {top} and branch {info['branch']}")
+
+
+def _transcript_cwds(path, tail=None):
+    """The cwd values in a transcript, oldest first (only its last `tail` bytes when given)."""
+    out = []
+    try:
+        with open(path, "rb") as f:
+            if tail:
+                f.seek(max(0, os.path.getsize(path) - tail))
+            for line in f:
+                try:
+                    c = json.loads(line).get("cwd")
+                except (ValueError, AttributeError):
+                    continue
+                if c and (not out or out[-1] != c):
+                    out.append(c)
+    except OSError:
+        pass
+    return out
+
+
+def _hook_subagent_stop(payload):
+    """Remove the _agents worktree a finished subagent worked in, when no work is lost. Never the
+    folder the main session itself works in (its plain subagents inherit that cwd)."""
+    session_cwd = (_transcript_cwds(payload.get("transcript_path") or "", tail=262144) or [""])[-1]
+    seen, notes = set(), []
+    for c in _transcript_cwds(payload.get("agent_transcript_path") or "") + [payload.get("cwd") or ""]:
+        info = worktree_info(c) if c and _in_agents_folder(c) else None
+        if not info or info["path"] in seen:
+            continue
+        top = info["path"]
+        seen.add(top)
+        if session_cwd and (session_cwd == top or session_cwd.startswith(top + os.sep)):
+            continue
+        repo = os.path.realpath(info["main"])
+        _, refusal = _lost_work(repo, top, info["branch"])
+        if refusal:
+            notes.append(f"csm: kept the agent's worktree {top}: {refusal}")
+            continue
+        err = _drop_worktree(repo, top, info["branch"])
+        notes.append(f"csm: {err}" if err else f"csm: removed the agent's worktree {top}")
+    return 0, "\n".join(notes)
+
+
+def cmd_worktree_hook():
+    """csm worktree hook: the WorktreeCreate, WorktreeRemove and SubagentStop hook (JSON on stdin)."""
+    try:
+        payload = json.load(sys.stdin)
+    except ValueError:
+        print("csm worktree hook: no JSON on stdin", file=sys.stderr)
+        sys.exit(1)
+    event = payload.get("hook_event_name", "")
+    handler = {"WorktreeCreate": _hook_worktree_create, "WorktreeRemove": _hook_worktree_remove,
+               "SubagentStop": _hook_subagent_stop}.get(event)
+    if not handler:
+        sys.exit(0)
+    try:
+        code, text = handler(payload)
+    except Exception as e:  # a crash must read as a refusal, never as a path
+        code, text = (1 if event != "SubagentStop" else 0), f"csm worktree hook ({event}): {e}"
+    if event == "WorktreeCreate" and code == 0:
+        print(text)  # the path, as the last stdout line
+    elif text:
+        print(text, file=sys.stderr)
+    sys.exit(code)
+
+
+# Port slots, databases and Redis DBs of worktrees. A slot (10 ports, `csm ports`) is lent only
+# while a worktree runs servers (`csm worktree up` / `down`), so kept worktrees never block the
+# 5 slots; the lease lives in SLOTS_FILE. Database names and Redis DB numbers belong to the
+# worktree folder (they survive `csm worktree next`), written into its copied env files.
+SLOTS_FILE = CLAUDE_DIR / "csm" / "slots.json"
+DEFAULT_SLOT_PORTS = {"web": 0, "api": 1, "web_test": 2, "api_test": 3}
+_LOCAL_HOSTS = {"localhost", "127.0.0.1", "::1", "0.0.0.0", "host.docker.internal"}
+_ENV_LINE_RE = re.compile(r'^(\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*)(.*?)(\s*)$')
+_DB_NAME_KEY_RE = re.compile(r'(?:^|_)(?:DB_NAME|DB_DATABASE|DATABASE_NAME|POSTGRES_DB|MYSQL_DATABASE|PG_DB|PGDATABASE)$')
+_REDIS_DB_KEY_RE = re.compile(r'(?:^|_)REDIS_DB$')
+_REMOTE_KEY_RE = re.compile(r'^(?:PROD|PRODUCTION|STAGING|STAGE|REMOTE|SOURCE|TARGET)_')
+REDIS_DBS = range(1, 16)  # Redis has 16 DBs; 0 stays the main checkout's
+
+
+class _SlotState:
+    """The lease file, locked while open: {repo: {"slots": {"1": {path, branch, since}},
+    "redis": {path: n}}}. Entries whose folder is no longer a worktree are dropped (unless
+    prune=False: a folder that is being moved)."""
+
+    def __init__(self, prune=True):
+        self.prune = prune
+
+    def __enter__(self):
+        SLOTS_FILE.parent.mkdir(parents=True, exist_ok=True)
+        self.lock = open(SLOTS_FILE.with_suffix(".lock"), "w")
+        fcntl.flock(self.lock, fcntl.LOCK_EX)
+        try:
+            self.data = json.loads(SLOTS_FILE.read_text())
+        except (OSError, ValueError):
+            self.data = {}
+        for repo in (list(self.data) if self.prune else ()):
+            r = self.data[repo]
+            r["slots"] = {k: v for k, v in (r.get("slots") or {}).items() if worktree_info(v.get("path", ""))}
+            r["redis"] = {p: n for p, n in (r.get("redis") or {}).items() if worktree_info(p)}
+            r["known"] = {p: n for p, n in (r.get("known") or {}).items() if worktree_info(p)}
+        return self
+
+    def repo(self, repo):
+        r = self.data.setdefault(repo, {})
+        for k in ("slots", "redis", "known"):  # known: folders that ever had a lease
+            r.setdefault(k, {})
+        return r
+
+    def __exit__(self, *exc):
+        if exc[0] is None:
+            self.data = {k: v for k, v in self.data.items() if any(v.get(x) for x in ("slots", "redis", "known"))}
+            tmp = SLOTS_FILE.with_suffix(f".{os.getpid()}.tmp")
+            tmp.write_text(json.dumps(self.data, indent=1))
+            os.replace(tmp, SLOTS_FILE)
+        self.lock.close()
+        return False
+
+
+def _lent_slot(repo, path):
+    try:
+        data = json.loads(SLOTS_FILE.read_text())
+    except (OSError, ValueError):
+        return None
+    path = os.path.realpath(path)
+    return next((int(k) for k, v in ((data.get(repo) or {}).get("slots") or {}).items()
+                 if os.path.realpath(v.get("path", "")) == path), None)
+
+
+def _release_slot(repo, path):
+    """Drop the slot lease and Redis DB number of a worktree folder (it is being removed)."""
+    if not SLOTS_FILE.exists():
+        return
+    path = os.path.realpath(path)
+    with _SlotState() as st:
+        r = st.repo(os.path.realpath(repo))
+        r["slots"] = {k: v for k, v in r["slots"].items() if os.path.realpath(v["path"]) != path}
+        r["redis"] = {p: n for p, n in r["redis"].items() if os.path.realpath(p) != path}
+        r["known"] = {p: n for p, n in r["known"].items() if os.path.realpath(p) != path}
+
+
+def _move_leases(repo, old, new, branch):
+    """A worktree folder moved (`csm worktree next`): its slot lease and Redis DB go with it."""
+    if not SLOTS_FILE.exists():
+        return
+    old, new = os.path.realpath(old), str(new)
+    with _SlotState(prune=False) as st:
+        r = st.repo(os.path.realpath(repo))
+        for v in r["slots"].values():
+            if os.path.realpath(v["path"]) == old:
+                v["path"], v["branch"] = new, branch
+        for k in ("redis", "known"):
+            r[k] = {(new if os.path.realpath(p) == old else p): n for p, n in r[k].items()}
+
+
+def _listening_ports():
+    try:
+        out = subprocess.run(["ss", "-ltnH"], capture_output=True, text=True, timeout=10).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    ports = set()
+    for line in out.splitlines():
+        cols = line.split()
+        if len(cols) >= 4 and cols[3].rsplit(":", 1)[-1].isdigit():
+            ports.add(int(cols[3].rsplit(":", 1)[-1]))
+    return ports
+
+
+def _worktree_env_files(path, repo):
+    """The worktree's git-ignored .env* files that csm copied from the main checkout (never
+    node_modules, never production or staging files)."""
+    out = _git(path, "ls-files", "-o", "-i", "--exclude-standard", "-z", "--", ":(glob)**/.env*").stdout
+    files = []
+    for rel in sorted(x for x in out.split("\0") if x):
+        name = os.path.basename(rel).lower()
+        if "node_modules" in pathlib.PurePath(rel).parts or "production" in name or "staging" in name:
+            continue
+        if os.path.isfile(os.path.join(repo, rel)) and os.path.isfile(os.path.join(path, rel)):
+            files.append(rel)
+    return files
+
+
+def _edit_env_files(path, files, edit):
+    """Run edit(key, value, lines_of_file) -> new value for every KEY=value line of each file;
+    write back the files that changed. Returns {file: [changed keys]}."""
+    changed = {}
+    for rel in files:
+        f = pathlib.Path(path, rel)
+        try:
+            lines = f.read_text().splitlines(keepends=True)
+        except (OSError, UnicodeDecodeError):
+            continue
+        keys, out = [], []
+        for line in lines:
+            body = line.rstrip("\r\n")
+            m = _ENV_LINE_RE.match(body)
+            if m and not body.lstrip().startswith("#"):
+                new = edit(m.group(2), m.group(3), lines)
+                if new is not None and new != m.group(3):
+                    line = m.group(1) + new + m.group(4) + line[len(body):]
+                    keys.append(m.group(2))
+            out.append(line)
+        if keys:
+            f.write_text("".join(out))
+            changed[rel] = keys
+    return changed
+
+
+def _slot_services(entry):
+    """{service: (main port, offset in the slot)} of the services a worktree runs itself."""
+    services = project_ports(entry)
+    mapping = (entry.get("worktree") or {}).get("ports")
+    if mapping is None:
+        mapping = {k: v for k, v in DEFAULT_SLOT_PORTS.items() if k in services}
+    return {k: (services[k], off) for k, off in mapping.items() if k in services}
+
+
+def _rewrite_slot_ports(path, repo, entry, slots, slot):
+    """Point the worktree's env files at slot `slot` (1-based): every main or other-slot port
+    of a service the worktree runs becomes that service's port in the slot."""
+    start = slots[slot - 1][0]
+    repl = {}
+    for main_port, off in _slot_services(entry).values():
+        for old in [main_port] + [a + off for a, _ in slots]:
+            if old != start + off:
+                repl[old] = start + off
+    if not repl:
+        return {}
+    num = re.compile(r'(?<![\d.])(' + '|'.join(str(p) for p in sorted(repl)) + r')(?![\d.])')
+    return _edit_env_files(path, _worktree_env_files(path, repo),
+                           lambda k, v, _: num.sub(lambda m: str(repl[int(m.group(1))]), v))
+
+
+def _resolve_worktree(spec, args):
+    """(repo, entry, worktree folder, branch) for `csm worktree up|down|db|next [TICKET/N] [DIR]`:
+    TICKET/N under the worktree root, else the worktree the current folder is in."""
+    rest = [a for a in args if not a.startswith('--')]
+    m = _TICKET_SPEC_RE.match(rest[0]) if rest and "/" in rest[0] else None
+    target = os.path.abspath(os.path.expanduser(rest[1 if m else 0])) if len(rest) > (1 if m else 0) \
+        else os.getcwd()
+    entry = folder_for(target)
+    if not entry:
+        print(f"No project profile for {target} (see `csm profile --all`).", file=sys.stderr)
+        sys.exit(1)
+    repo = os.path.realpath(os.path.expanduser(entry["path"]))
+    path = pathlib.Path(_worktree_root(), os.path.basename(repo), m.group(1), m.group(2)) if m else target
+    info = worktree_info(path)
+    if not info or os.path.realpath(info["main"]) != repo:
+        print(f"csm: {path} is not a worktree of {repo}. Usage: csm worktree {spec} [TICKET/N] [DIR]",
+              file=sys.stderr)
+        sys.exit(1)
+    return repo, entry, info["path"], info["branch"]
+
+
+def cmd_worktree_up(args):
+    """csm worktree up [TICKET/N] [DIR]: lend the worktree a free port slot for its servers and
+    write the slot's ports into its env files."""
+    repo, entry, path, branch = _resolve_worktree("up", args)
+    prof = resolve_profile(entry)
+    slots = (prof.get("ports") or {}).get("worktrees")
+    if not slots:
+        print(f"csm: {prof['name']} has no port block (`csm ports`), so no slots to lend.", file=sys.stderr)
+        sys.exit(1)
+    listening = _listening_ports()
+    with _SlotState() as st:
+        r = st.repo(repo)
+        slot = next((int(k) for k, v in r["slots"].items() if os.path.realpath(v["path"]) == os.path.realpath(path)),
+                    None)
+        busy = []
+        if slot is None:
+            others = {}
+            for block in _git(repo, "worktree", "list", "--porcelain").stdout.strip().split("\n\n"):
+                p = (block.splitlines() or [""])[0].removeprefix("worktree ")
+                if p and os.path.realpath(p) not in (repo, os.path.realpath(path)) and \
+                        not any(os.path.realpath(k) == os.path.realpath(p) for k in r["known"]):
+                    s = _worktree_slot(p, slots)
+                    if s:
+                        others[s] = p  # a slot picked by hand before csm lent slots
+            for i, (a, b) in enumerate(slots, 1):
+                used = sorted(x for x in (listening or ()) if a <= x <= b)
+                if str(i) in r["slots"]:
+                    busy.append(f"slot {i}: lent to {r['slots'][str(i)]['branch'] or r['slots'][str(i)]['path']}")
+                elif i in others:
+                    busy.append(f"slot {i}: used by the env files of {others[i]}")
+                elif used:
+                    busy.append(f"slot {i}: ports in use {', '.join(map(str, used))}")
+                else:
+                    slot = i
+                    break
+            if slot is None:
+                print("csm: no free port slot:\n  " + "\n  ".join(busy), file=sys.stderr)
+                sys.exit(1)
+            r["slots"][str(slot)] = {"path": str(path), "branch": branch,
+                                     "since": datetime.now(timezone.utc).isoformat()}
+            r["known"][str(path)] = slot
+    changed = _rewrite_slot_ports(path, repo, entry, slots, slot)
+    a, b = slots[slot - 1]
+    print(f"Slot {slot} ({a}-{b}) lent to {branch or path}")
+    svc = _slot_services(entry)
+    for name, (main_port, off) in sorted(svc.items(), key=lambda kv: kv[1][1]):
+        print(f"  {name:<10} {a + off}   (main {main_port})")
+    shared = {k: v for k, v in project_ports(entry).items() if k not in svc}
+    if shared:
+        print("  shared on main's ports: " + ", ".join(f"{k} {v}" for k, v in shared.items()))
+    if changed:
+        print("Env files: " + "; ".join(f"{f} ({', '.join(k)})" for f, k in changed.items()))
+    elif svc:
+        print("Env files: no value uses " + ", ".join(f"{k} {v[0]}" for k, v in svc.items())
+              + "; set this worktree's server ports to the slot by hand")
+    if listening is None:
+        print("(ss -ltn failed: ports in use were not checked)")
+    print(f"Release it when the servers stop: csm worktree down{' ' + branch if branch else ''}")
+
+
+def cmd_worktree_down(args):
+    """csm worktree down [TICKET/N] [DIR]: give the worktree's port slot back."""
+    repo, _, path, branch = _resolve_worktree("down", args)
+    with _SlotState() as st:
+        r = st.repo(repo)
+        mine = [k for k, v in r["slots"].items() if os.path.realpath(v["path"]) == os.path.realpath(path)]
+        for k in mine:
+            del r["slots"][k]
+    if mine:
+        print(f"Slot {mine[0]} released by {branch or path} (its env files keep the slot's ports until "
+              f"the next `csm worktree up`)")
+    else:
+        print(f"{branch or path} holds no slot")
+
+
+def _db_suffix(path, branch):
+    tag = branch if _TICKET_SPEC_RE.match(branch or "") and "/" in branch else os.path.basename(path)
+    return "_" + re.sub(r'[^a-z0-9]+', '_', tag.lower()).strip("_")
+
+
+def _local_url(v):
+    try:
+        u = urllib.parse.urlsplit(v)
+        return u if u.scheme and u.hostname in _LOCAL_HOSTS else None
+    except ValueError:
+        return None
+
+
+def _env_db_edit(suffix, redis_n, want_db, want_redis, found):
+    """The edit function for _edit_env_files: database names get the worktree's suffix (once:
+    a name that already ends in a ticket suffix stays, so `next` keeps the data), Redis DB
+    numbers become redis_n. Local servers only; found collects the databases for --create."""
+    def keep(name):
+        return name.endswith(suffix) or re.search(r'_[a-z][a-z0-9]*_\d+_\d+$', name) is not None
+
+    def edit(key, value, lines):
+        if _REMOTE_KEY_RE.match(key):
+            return None
+        q = value[:1] if value[:1] in "\"'" and value.endswith(value[:1]) and len(value) > 1 else ""
+        v = value[1:-1] if q else value
+        u = _local_url(v) if "://" in v else None
+        new = None
+        if u and want_db and re.match(r'^(postgres|postgresql|mysql|mariadb)(\+\w+)?$', u.scheme):
+            name = u.path.lstrip("/")
+            if re.fullmatch(r'[A-Za-z0-9_]+', name or ""):
+                if not keep(name):
+                    name = (name + suffix)[:63]
+                found.append({"kind": "mysql" if u.scheme.startswith(("mysql", "mariadb")) else "postgres",
+                              "port": u.port, "user": urllib.parse.unquote(u.username or ""),
+                              "password_in": key, "name": name})
+                new = u._replace(path="/" + name).geturl()
+        elif u and want_redis and u.scheme in ("redis", "rediss"):
+            new = u._replace(path=f"/{redis_n}").geturl()
+            found.append({"kind": "redis"})
+        elif want_db and _DB_NAME_KEY_RE.search(key) and re.fullmatch(r'[A-Za-z0-9_]+', v or ""):
+            env = dict(m.group(2, 3) for m in (_ENV_LINE_RE.match(x.rstrip("\r\n")) for x in lines) if m)
+            hosts = [h.strip("\"'") for k, h in env.items() if k.endswith("HOST") and not _REMOTE_KEY_RE.match(k)
+                     and re.search(r'DB|PG|POSTGRES|MYSQL|DATABASE', k)]
+            if all(h in _LOCAL_HOSTS for h in hosts):
+                new = v if keep(v) else (v + suffix)[:63]
+                prefix = key[:-len(_DB_NAME_KEY_RE.search(key).group(0))]
+                dbkeys = [k for k in env if k.startswith(prefix) and not _REMOTE_KEY_RE.match(k)
+                          and re.search(r'DB|PG|POSTGRES|MYSQL|DATABASE', k[len(prefix):])]
+                port = next((env[k] for k in dbkeys if k.endswith("PORT")), "")
+                user = next((env[k].strip("\"'") for k in dbkeys if re.search(r'USER(NAME)?$', k)), "")
+                pw = next((k for k in dbkeys if re.search(r'PASS(WORD)?$', k)), "")
+                driver = " ".join(env[k].strip("\"'").lower() for k in dbkeys
+                                  if re.search(r'(CONNECTION|DRIVER|TYPE|ENGINE|DIALECT)$', k))
+                mysql = re.search(r'MYSQL|MARIA', key) or re.search(r'mysql|maria', driver)
+                found.append({"kind": "mysql" if mysql else "postgres",
+                              "port": int(port.strip("\"'")) if port.strip("\"'").isdigit() else None,
+                              "user": user, "password_in": pw, "name": new})
+        elif want_redis and _REDIS_DB_KEY_RE.search(key) and v.isdigit():
+            new = str(redis_n)
+            found.append({"kind": "redis"})
+        return None if new is None else q + new + q
+    return edit
+
+
+def _setup_worktree_data(repo, path, branch, want_db=True, want_redis=True):
+    """Give a worktree its own database names and Redis DB number in its env files.
+    Returns (changed {file: keys}, redis number or None, databases found)."""
+    redis_n = None
+    if want_redis:
+        with _SlotState() as st:
+            r = st.repo(repo)
+            redis_n = r["redis"].get(str(path)) or next(
+                (n for n in REDIS_DBS if n not in r["redis"].values()), None)
+            if redis_n is None:
+                want_redis = False
+            else:
+                r["redis"][str(path)] = redis_n
+    found = []
+    changed = _edit_env_files(path, _worktree_env_files(path, repo),
+                              _env_db_edit(_db_suffix(path, branch), redis_n, want_db, want_redis, found))
+    if want_redis and not any(d["kind"] == "redis" for d in found):
+        _release_redis(repo, path)  # nothing in the env files uses it
+        redis_n = None
+    uniq = {(d["kind"], d["port"], d["name"]): d for d in found if d["kind"] != "redis"}
+    return changed, redis_n, list(uniq.values())
+
+
+def _release_redis(repo, path):
+    with _SlotState() as st:
+        st.repo(repo)["redis"].pop(str(path), None)
+
+
+def _env_value(path, files, key):
+    for rel in files:
+        try:
+            for line in pathlib.Path(path, rel).read_text().splitlines():
+                m = _ENV_LINE_RE.match(line)
+                if m and m.group(2) == key:
+                    v = m.group(3)
+                    return v[1:-1] if len(v) > 1 and v[0] in "\"'" and v[-1] == v[0] else v
+        except (OSError, UnicodeDecodeError):
+            continue
+    return None
+
+
+def _create_database(db, password):
+    """CREATE DATABASE inside the Docker container that publishes db's port (no client on the
+    host is needed). The password goes by variable name (`docker exec -e NAME`), never in argv.
+    Returns a sentence."""
+    if not re.fullmatch(r'[a-z0-9_]+', db["name"]) or not db["port"]:
+        return f"{db['name']}: skipped (no port or an unusual name; create it by hand)"
+    try:
+        ids = subprocess.run(["docker", "ps", "-q", "--filter", f"publish={db['port']}"],
+                             capture_output=True, text=True, timeout=20).stdout.split()
+    except (OSError, subprocess.TimeoutExpired):
+        ids = []
+    if len(ids) != 1:
+        return f"{db['name']}: no single Docker container publishes port {db['port']}; create it by hand"
+    env = dict(os.environ)
+    if db["kind"] == "postgres":
+        env["PGPASSWORD"] = password or ""
+        base = ["docker", "exec", "-e", "PGPASSWORD", ids[0], "psql", "-U", db["user"] or "postgres",
+                "-d", "postgres", "-tAc"]
+        check = subprocess.run(base + [f"SELECT 1 FROM pg_database WHERE datname='{db['name']}'"],
+                               capture_output=True, text=True, env=env, timeout=60)
+        if check.returncode == 0 and check.stdout.strip() == "1":
+            return f"{db['name']}: already there"
+        r = subprocess.run(base + [f'CREATE DATABASE "{db["name"]}"'], capture_output=True, text=True,
+                           env=env, timeout=60)
+    else:
+        env["MYSQL_PWD"] = password or ""
+        r = subprocess.run(["docker", "exec", "-e", "MYSQL_PWD", ids[0], "mysql", "-u", db["user"] or "root",
+                            "-e", f"CREATE DATABASE IF NOT EXISTS `{db['name']}`"],
+                           capture_output=True, text=True, env=env, timeout=60)
+    if r.returncode != 0:
+        err = (r.stderr or r.stdout).strip().splitlines()
+        return f"{db['name']}: not created ({err[-1] if err else 'exit ' + str(r.returncode)})"
+    return f"{db['name']}: created (empty: run the project's migrations)"
+
+
+def _print_data_setup(changed, redis_n, dbs):
+    if changed:
+        print("Env files: " + "; ".join(f"{f} ({', '.join(k)})" for f, k in changed.items()))
+    print(f"Databases: {', '.join(sorted({d['name'] for d in dbs})) or 'none found in the env files'}")
+    print(f"Redis DB:  {redis_n if redis_n is not None else 'none (no REDIS_DB key or local redis:// URL)'}")
+
+
+def cmd_worktree_db(args):
+    """csm worktree db [TICKET/N] [DIR] [--create]: own database names and Redis DB number in the
+    worktree's env files; --create makes the missing databases (empty) in their Docker container."""
+    repo, _, path, branch = _resolve_worktree("db", args)
+    changed, redis_n, dbs = _setup_worktree_data(repo, path, branch)
+    _print_data_setup(changed, redis_n, dbs)
+    if '--create' in args:
+        files = _worktree_env_files(path, repo)
+        for d in dbs:
+            pw = None
+            if d["password_in"]:
+                raw = _env_value(path, files, d["password_in"]) or ""
+                u = _local_url(raw) if "://" in raw else None
+                pw = urllib.parse.unquote(u.password or "") if u else raw
+            print("  " + _create_database(d, pw))
+    elif dbs:
+        print("Create them (empty) with: csm worktree db --create")
+
+
+def _procs_in(path):
+    """[(pid, name)] of processes whose working folder is inside path, except this one and the
+    processes that started it (the session that runs csm)."""
+    mine, pid = {os.getpid()}, os.getppid()
+    while pid > 1 and pid not in mine:
+        mine.add(pid)
+        try:
+            pid = int(pathlib.Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[1])
+        except (OSError, ValueError, IndexError):
+            break
+    path = os.path.realpath(path)
+    out = []
+    for d in pathlib.Path("/proc").iterdir():
+        if not d.name.isdigit() or int(d.name) in mine:
+            continue
+        try:
+            cwd = os.readlink(d / "cwd")
+            if cwd == path or cwd.startswith(path + os.sep):
+                out.append((int(d.name), (d / "comm").read_text().strip()))
+        except OSError:
+            continue
+    return sorted(out)
+
+
+def cmd_worktree_next(args):
+    """csm worktree next [TICKET/N] [DIR]: the next round in the same folder: the worktree moves
+    to TICKET/N+1 (node_modules, env files, database and slot stay) and starts branch TICKET/N+1
+    from fresh origin/main. Refused when work would be lost or another process works in it."""
+    repo, _, path, branch = _resolve_worktree("next", args)
+    m = _TICKET_SPEC_RE.match(branch or "")
+    if not m or not m.group(2):
+        print(f"csm: {path} is on {branch or 'a detached HEAD'}, not a TICKET/N branch", file=sys.stderr)
+        sys.exit(1)
+    ticket = m.group(1)
+    dirty = [x[3:] for x in _git(path, "status", "--porcelain").stdout.splitlines() if x]
+    if dirty:
+        print(f"csm: not moved, {len(dirty)} uncommitted file(s) in {path}: {', '.join(dirty[:10])}"
+              f"{' ...' if len(dirty) > 10 else ''}  (commit and push them first)", file=sys.stderr)
+        sys.exit(1)
+    _, refusal = _lost_work(repo, path, branch, discard=True)  # ignored files move with the folder
+    if refusal:
+        print(f"csm: not moved, {refusal}", file=sys.stderr)
+        sys.exit(1)
+    procs = _procs_in(path)
+    if procs:
+        print("csm: not moved, these processes work in it (stop them first): "
+              + ", ".join(f"{name} (pid {pid})" for pid, name in procs), file=sys.stderr)
+        sys.exit(1)
+    _fetch(repo)
+    ns = _next_namespace(repo, ticket)
+    new_branch = f"{ticket}/{ns}"
+    new_path = pathlib.Path(_worktree_root(), os.path.basename(repo), ticket, str(ns))
+    if new_path.exists():
+        print(f"csm: not moved, {new_path} already exists", file=sys.stderr)
+        sys.exit(1)
+    r = _git(repo, "worktree", "move", str(path), str(new_path))
+    if r.returncode != 0:
+        print(f"csm: git worktree move failed: {r.stderr.strip()}", file=sys.stderr)
+        sys.exit(1)
+    base = _base_ref(repo)
+    r = _git(new_path, "switch", "-q", "--no-track", "-c", new_branch, base)
+    if r.returncode != 0:
+        back = _git(repo, "worktree", "move", str(new_path), str(path))
+        print(f"csm: git switch to {new_branch} failed: {r.stderr.strip()}; folder "
+              f"{'moved back to ' + str(path) if back.returncode == 0 else 'left at ' + str(new_path)}",
+              file=sys.stderr)
+        sys.exit(1)
+    if _ref_exists(repo, f"refs/heads/{branch}"):
+        _git(repo, "branch", "-D", branch)  # safe: _lost_work found its commits on the remote or main
+    _move_leases(repo, path, new_path, new_branch)
+    print(f"Worktree: {new_path} (moved from {path})")
+    print(f"Branch:   {new_branch} (from {base}); {branch} deleted, its commits are pushed or merged")
+    print(f"Session:  {ticket}/{ns}.001")
+    print(f"Start:    cd {shlex.quote(str(new_path))} && csm new {ticket}/{ns}")
+
+
+def _cached_task(key):
+    """The ticket from the task cache, else from its tracker (one read call); None if unknown."""
+    conn, _ = route(key, os.getcwd())
+    if not conn:
+        return None
+    hit = next((t for t in _cache_get(conn) if t.get('key', '').upper() == key.upper()), None)
+    if hit:
+        return hit
+    try:
+        return fetch_task(key, conn)
+    except TaskSourceError:
+        return {"key": key, "status": "?"}
+
+
+def _worktree_slot(path, slots):
+    """The port slot (1-based) a worktree's env files use, or None."""
+    nums = set()
+    for line in _git(path, "status", "--porcelain", "--ignored").stdout.splitlines():
+        rel = line[3:].strip().strip('"')
+        if line.startswith("!! ") and os.path.basename(rel).startswith(".env") and \
+                os.path.basename(rel) != PORTS_FILE and os.path.isfile(os.path.join(path, rel)):  # PORTS_FILE: the whole block
+            try:
+                text = pathlib.Path(path, rel).read_text(errors="replace")
+            except OSError:
+                continue
+            nums.update(int(n) for n in re.findall(r'(?m)^\s*[A-Za-z0-9_]+\s*=\s*["\']?(\d{2,5})\b', text))
+    for i, (a, b) in enumerate(slots or [], 1):
+        if any(a <= n <= b for n in nums):
+            return i
+    return None
+
+
+def _pr_state(repo, branch):
+    try:
+        r = subprocess.run(["gh", "pr", "list", "--head", branch, "--state", "all", "--json", "number,state",
+                            "--limit", "1"], cwd=repo, capture_output=True, text=True, timeout=15)
+        prs = json.loads(r.stdout) if r.returncode == 0 else None
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        prs = None
+    if prs is None:  # gh knows only GitHub remotes: say where the repo lives instead
+        url = _git(repo, "remote", "get-url", "origin").stdout.strip()
+        if url.startswith(("/", "file:", ".")):
+            return "PR n/a (local remote)"
+        host = re.sub(r'^(?:\w+://)?(?:[^@/]*@)?([^/:]+).*$', r'\1', url) if url else ''
+        return f"PR n/a ({host})" if host and 'github' not in host else "PR ?"
+    return f"PR #{prs[0]['number']} {prs[0]['state'].lower()}" if prs else "no PR"
+
+
+def _disk_use(path):
+    try:
+        kb = int(subprocess.run(["du", "-sk", path], capture_output=True, text=True, timeout=30).stdout.split()[0])
+    except (OSError, ValueError, IndexError, subprocess.TimeoutExpired):
+        return "?"
+    return f"{kb} KB" if kb < 1024 else f"{kb / 1024:.0f} MB" if kb < 1024 * 1024 else f"{kb / 1048576:.1f} GB"
+
+
 def cmd_worktrees(args):
-    """csm worktrees [DIR]: the project's linked worktrees with branch and unsaved work."""
+    """csm worktrees [DIR]: the project's linked worktrees: ticket, branch, port slot, uncommitted and
+    unpushed work, pull request and tracker state, last session, last commit, disk use, folder."""
     target = _profile_target(args)
     entry = folder_for(target)
     if not entry:
         print(f"No project profile for {target}.", file=sys.stderr)
         sys.exit(1)
     repo = os.path.realpath(os.path.expanduser(entry["path"]))
+    prof = resolve_profile(entry)
+    slots = (prof.get("ports") or {}).get("worktrees")
+    sessions = scan_transcripts()
     out = _git(repo, "worktree", "list", "--porcelain").stdout
-    rows = []
+    rows, ready = [], []
     for block in out.strip().split("\n\n"):
         f = dict((line.split(" ", 1) + [""])[:2] for line in block.splitlines())
         path = f.get("worktree", "")
         if not path or os.path.realpath(path) == repo:
             continue
         branch = f.get("branch", "").removeprefix("refs/heads/") or "(detached)"
+        ticket = branch.split("/")[0] if _TICKET_RE.match(branch.split("/")[0]) else "-"
         dirty = len([x for x in _git(path, "status", "--porcelain").stdout.splitlines() if x])
         if _ref_exists(repo, f"refs/remotes/origin/{branch}"):
             ahead = _git(path, "rev-list", "--count", f"origin/{branch}..HEAD").stdout.strip() or "?"
             pushed = f"{ahead} unpushed"
         else:
             pushed = "never pushed"
+        lent = _lent_slot(repo, path)
+        env_slot = _worktree_slot(path, slots)
+        slot_text = f"slot {lent}" if lent else f"slot {env_slot} (not lent)" if env_slot else "no slot"
+        task = _cached_task(ticket) if ticket != "-" else None
+        mine = [s for s in sessions if any((s.get(k) or "") == path or (s.get(k) or "").startswith(path + os.sep)
+                                           for k in ("start_cwd", "cwd"))]  # started here, or moved in
+        newest = max(mine, key=lambda s: s.get("last_ts") or "") if mine else None
+        last_session = (newest.get("title") or "").split(":")[0].strip() if newest else "no session"
         last = _git(path, "log", "-1", "--format=%cr").stdout.strip()
-        rows.append((branch, f"{dirty} uncommitted", pushed, last, path))
+        pr, status = _pr_state(repo, branch), (task or {}).get("status") or "-"
+        rows.append((ticket, branch, slot_text, f"{dirty} uncommitted", pushed, pr, status, last_session,
+                     f"commit {last}", _disk_use(path), path))
+        if _removal_ready(repo, path, branch, pr, status, newest):
+            ready.append(f"{AGENTS_FOLDER}/{os.path.basename(path)}" if _in_agents_folder(path) else branch)
     if not rows:
         print(f"{_project_name(entry)}: no worktrees")
         return
     print(f"{_project_name(entry)}: {len(rows)} worktree{'s' if len(rows) != 1 else ''}")
-    w = [max(len(r[i]) for r in rows) for i in range(4)]
+    n = len(rows[0]) - 1
+    w = [max(len(r[i]) for r in rows) for i in range(n)]
     for r in rows:
-        print("  " + "  ".join(r[i].ljust(w[i]) for i in range(4)) + "  " + r[4])
+        print("  " + "  ".join(r[i].ljust(w[i]) for i in range(n)) + "  " + r[n])
+    if ready:
+        print(f"Ready to remove (ticket closed, merged, nothing unsaved, no session for {IDLE_DAYS} days); "
+              f"remove each only after the owner says yes:")
+        for b in ready:
+            print(f"  csm worktree remove {b}")
+
+
+CLOSED_STATES = {"done", "closed", "resolved", "fixed", "merged", "released", "verified", "canceled",
+                 "cancelled", "duplicate", "won't fix", "wont fix", "obsolete"}
+IDLE_DAYS = 14
+
+
+def _removal_ready(repo, path, branch, pr, status, newest):
+    """Plan v4 cleanup: a worktree is offered for removal when its ticket is closed in the
+    tracker, its work is merged (a merged PR, or every commit already on origin's main),
+    `csm worktree remove` would lose nothing, and no session ran in it for IDLE_DAYS. A leftover
+    _agents folder (Claude Code's own worktrees) needs only the last two."""
+    if not _in_agents_folder(path):
+        if status.strip().lower() not in CLOSED_STATES or not _TICKET_SPEC_RE.match(branch or ""):
+            return False
+        merged = " merged" in pr or _git(path, "rev-list", "--count", f"{_base_ref(repo)}..HEAD").stdout.strip() == "0"
+        if not merged:
+            return False
+    if _lost_work(repo, path, branch)[1]:
+        return False
+    stamps = [_git(path, "log", "-1", "--format=%ct").stdout.strip()]
+    if newest and newest.get("last_ts"):
+        try:
+            stamps.append(str(int(datetime.fromisoformat(newest["last_ts"].replace("Z", "+00:00")).timestamp())))
+        except ValueError:
+            return False
+    latest = max(int(s) for s in stamps if s.isdigit()) if any(s.isdigit() for s in stamps) else 0
+    return time.time() - latest > IDLE_DAYS * 86400
 
 
 # ── New session ─────────────────────────────────────────────────────
@@ -3064,14 +4092,20 @@ def cmd_new(text):
     _start_new(_new_session_title(ticket, phase, session, title))
 
 
+def _foreground():
+    """Plain `claude` in this terminal instead of background + attach (CSM_FOREGROUND=1, or
+    "sessions": {"background": false} in csm.json)."""
+    return os.environ.get('CSM_FOREGROUND') == '1' or \
+        (_load_config().get("sessions") or {}).get("background") is False
+
+
 def _start_new(full_title, foreground=None):
     """Start a session. Default: a Claude Code background session that this terminal then
     attaches to (csm attach), so its hops continue in the same tab; foreground (csm new --fg, or
     "sessions": {"background": false} in csm.json): plain `claude -n` in this terminal."""
     print(f"→ {full_title}", file=sys.stderr)
     if foreground is None:
-        foreground = os.environ.get('CSM_FOREGROUND') == '1' or \
-            (_load_config().get("sessions") or {}).get("background") is False
+        foreground = _foreground()
     if foreground:
         os.execvp('claude', ['claude', '-n', full_title])
         return
@@ -3080,8 +4114,7 @@ def _start_new(full_title, foreground=None):
     if r.returncode != 0:
         print(f"csm: could not start {full_title}: {(r.stderr or r.stdout).strip()}", file=sys.stderr)
         sys.exit(1)
-    g = _parse_title(full_title) or {}
-    cmd_attach(f"{g['ticket']}/{g['phase']}" if g.get('ticket') and g.get('phase') else full_title.split(':')[0])
+    cmd_attach(_chain_prefix(full_title), first=_started_id(r.stdout))
 
 
 def cmd_new_pick():
@@ -3310,7 +4343,8 @@ def _hop_session(match, dry_run=False, handoff=None, message=None, background=Fa
     prompt = _hop_prompt(_strip_wrapping_quotes(title), match.get('session_id', ''),
                          transcript, handoff, message)
     if background:
-        cwd = match.get('cwd') or os.getcwd()
+        cwd = _hop_folder(match) or os.getcwd()
+        _need_folder(cwd, title)
         old_key = _strip_wrapping_quotes(title).split(':')[0].strip()
         new_key = new_title.split(':')[0].strip()
         # The first line the new session shows: where the hop happened.
@@ -3324,11 +4358,11 @@ def _hop_session(match, dry_run=False, handoff=None, message=None, background=Fa
         print(first)
         me = os.environ.get('CLAUDE_CODE_SESSION_ID') or ''
         new_short = re.search(r'backgrounded · (\w+)', first)
-        if me and new_short:
-            _pass_grind(me[:8], new_short.group(1))
-        if me and me == match.get('session_id'):
-            _end_session(me, (_parse_title(new_title) or {}).get('ticket') or new_key)
-        return
+        if me and me == match.get('session_id'):  # this session hops: its chain moves on
+            if new_short:
+                _pass_grind(me[:8], new_short.group(1))
+            _end_session(me, _chain_prefix(new_title))
+        return new_short.group(1) if new_short else None
     if dry_run:
         clean = _strip_wrapping_quotes(title)
         self_path = os.path.abspath(__file__)
@@ -3345,9 +4379,52 @@ def _hop_session(match, dry_run=False, handoff=None, message=None, background=Fa
         os.execvp('claude', ['claude', '-n', new_title, prompt])
 
 
+def _chain_prefix(title):
+    """What `csm attach` follows for a session: TICKET/N (its own worktree chain), else the name
+    before the colon."""
+    g = _parse_title(_strip_wrapping_quotes(title or '')) or {}
+    if g.get('ticket') and g.get('phase'):
+        return f"{g['ticket']}/{g['phase']}"
+    return (title or '').split(':')[0].strip()
+
+
+def _start_folder(session):
+    """The folder a session started in (its transcript belongs to that project)."""
+    return session.get('start_cwd') or session.get('cwd') or ''
+
+
+def _hop_folder(session):
+    """The folder a hop's successor starts in: the git worktree of the same repository that the
+    session worked in last, else the folder it started in. A background session in a main
+    checkout moves into its ticket's worktree before its first edit; a successor that started
+    in the main checkout again would have to enter that folder by path, and Claude Code stops
+    that with a permission prompt. (Resume keeps the start folder: its transcript is there.)"""
+    start, now = _start_folder(session), session.get('cwd') or ''
+    if not start or not now or now == start or now.startswith(start.rstrip(os.sep) + os.sep):
+        return start
+    wt = worktree_info(now)
+    if wt and os.path.isdir(start) and os.path.realpath(wt["main"]) == (_main_checkout(start) or ''):
+        return wt["path"]
+    return start
+
+
+def _need_folder(cwd, title):
+    if not os.path.isdir(cwd):
+        print(f"csm: the folder of {title} no longer exists: {cwd} (a removed worktree?). "
+              f"Make it again (csm worktree new) or continue from another folder.", file=sys.stderr)
+        sys.exit(1)
+
+
+def _started_id(stdout):
+    """The short id in `claude --bg`'s "backgrounded · <id> · <name>" line, or None."""
+    m = re.search(r'backgrounded · (\w+)', stdout or '')
+    return m.group(1) if m else None
+
+
 def _end_session(session_id, ticket):
     """End a running session: a background one with `claude stop`, an interactive one (a
-    terminal tab) with SIGTERM to its claude process; both run the SessionEnd hooks."""
+    terminal tab) with SIGTERM to its claude process; both run the SessionEnd hooks. ticket is
+    what `csm attach` follows (TICKET/N)."""
     me = next((a for a in _agents() if a.get('sessionId') == session_id), None)
     if me and me.get('kind') == 'background' and me.get('id'):
         print(f"stopping this session ({me['id']}); `csm attach {ticket}` follows the chain")
@@ -3376,26 +4453,35 @@ def cmd_resume(query):
     if not match:
         print(f"csm: no session matching {query!r}", file=sys.stderr)
         sys.exit(1)
+    _resume_session(match, query)
+
+
+def _resume_session(match, query=None):
+    """Continue a session (a scan_transcripts row) as a background session and attach this terminal
+    (csm resume and the picker's Enter)."""
     sid, title = match.get('session_id', ''), _strip_wrapping_quotes(match.get('title') or '')
     me = next((a for a in _agents() if a.get('sessionId') == sid), None)
-    g = _parse_title(title) or {}
-    prefix = f"{g['ticket']}/{g['phase']}" if g.get('ticket') and g.get('phase') else (title.split(':')[0] or sid[:8])
+    prefix = _chain_prefix(title) or sid[:8]
     if me and me.get('kind') != 'background' and me.get('status'):
-        print(f"csm: {title} is still open in a terminal; type /exit there first, then csm resume {query}",
+        print(f"csm: {title} is still open in a terminal; type /exit there first, then csm resume {query or prefix}",
               file=sys.stderr)
         sys.exit(1)
+    first = me.get('id') if me and me.get('kind') == 'background' else None
     if me and me.get('kind') == 'background' and me.get('status') and me.get('state') != 'stopped':
         print(f"→ {title} is running; attaching", file=sys.stderr)
     else:
+        cwd = _start_folder(match) or os.getcwd()
+        _need_folder(cwd, title)
         # a stopped background session keeps its own options: flags would start a copy
         cmd = ['claude', '--bg', '--resume', sid] if me and me.get('kind') == 'background' else \
             ['claude', '--bg', '--resume', sid, '-n', title, '--permission-mode', 'auto']
-        r = subprocess.run(cmd, cwd=match.get('cwd') or os.getcwd(), capture_output=True, text=True)
+        r = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True)
         if r.returncode != 0:
             print(f"csm: could not resume {title}: {(r.stderr or r.stdout).strip()}", file=sys.stderr)
             sys.exit(1)
         print(r.stdout.strip().splitlines()[0] if r.stdout.strip() else f"resumed {title}")
-    cmd_attach(prefix)
+        first = _started_id(r.stdout) or first
+    cmd_attach(prefix, first=first)
 
 
 def cmd_run(args):
@@ -3405,17 +4491,20 @@ def cmd_run(args):
         print('Usage: csm run "TICKET/N.S: Title" ["first prompt"]', file=sys.stderr)
         sys.exit(1)
     title = args[0]
+    g = _parse_title(title) or {}
+    if not (g.get('ticket') and g.get('phase') and g.get('session')):
+        print(f'csm run: {title!r} is not a session name. Usage: csm run "TICKET/N.S: Title" ["first prompt"]',
+              file=sys.stderr)
+        sys.exit(1)
     cmd = ['claude', '--bg', '-n', title, '--permission-mode', 'auto'] + ([args[1]] if len(args) > 1 else [])
     r = subprocess.run(cmd, capture_output=True, text=True)
     if r.returncode != 0:
         print(f"csm: could not start {title}: {(r.stderr or r.stdout).strip()}", file=sys.stderr)
         sys.exit(1)
-    g = _parse_title(title) or {}
-    short = re.search(r'backgrounded · (\w+)', r.stdout)
-    if short and g.get('ticket'):
-        _mark_grind(short.group(1), g['ticket'], os.getcwd())
-    prefix = f"{g['ticket']}/{g['phase']}" if g.get('ticket') and g.get('phase') else title.split(':')[0]
-    cmd_attach(prefix)
+    short = _started_id(r.stdout)
+    if short:
+        _mark_grind(short, g['ticket'], os.getcwd())
+    cmd_attach(_chain_prefix(title), first=short)
 
 
 def _mark_grind(short_id, ticket, cwd, hops=0):
@@ -3452,12 +4541,19 @@ def _timeline_count(cwd, ticket):
     return count
 
 
+def _agents_working(tasks):
+    """Subagents or workflows still running (their results are lost when the session ends). Shells,
+    monitors and teammates do not count: the same filter as hooks/context-hop.sh."""
+    return sum(1 for t in tasks or [] if isinstance(t, dict) and t.get('type') in ('subagent', 'workflow')
+               and t.get('status') not in ('completed', 'failed', 'killed'))
+
+
 def round_check(payload):
     """Stop hook for grind chains: when the task log got a new Timeline line (a finished
     round) and no subagent runs, ask the session to hop; stop the chain at MAX_GRIND_HOPS."""
     sid = (payload.get("session_id") or "")[:8]
     f = pathlib.Path(GRIND_DIR, f"{sid}.json")
-    if not sid or not f.is_file() or payload.get("background_tasks"):
+    if not sid or not f.is_file() or _agents_working(payload.get("background_tasks")):
         return
     m = json.loads(f.read_text())
     now = _timeline_count(payload.get("cwd") or m.get("cwd") or os.getcwd(), m.get("ticket", ""))
@@ -3568,25 +4664,63 @@ def _attach_until_exit(head):
 def _end_attached(head):
     """/exit in an attached session: stop it and take it off `claude agents`. A session that runs in
     a git worktree is only stopped, because `claude rm` also deletes a session's worktree."""
-    name, short, cwd = head.get('name') or head['id'], head['id'], head.get('cwd')
+    name, short = head.get('name') or head['id'], head['id']
     subprocess.run(['claude', 'stop', short], capture_output=True, text=True)
-    if cwd and not worktree_info(cwd):
+    if head.get('cwd') and not _in_worktree(head):
         subprocess.run(['claude', 'rm', short], capture_output=True, text=True)
     g = _parse_title(name) or {}
     print(f"csm: ended {name} (/exit). Its conversation is kept: csm resume {g.get('ticket') or short}")
 
 
-def cmd_attach(prefix, wait=180):
-    """csm attach TICKET[/N]: attach this terminal to the newest live session of the chain; when
-    it hops (stops itself), attach to its successor; ends when no successor shows up. /exit in the
-    attached session ends that session and returns to the shell; leaving it (← or Ctrl+Z) keeps
-    it running."""
-    seen = set()
+def _tidy_hopped(prev, agents):
+    """After a hop: `claude rm` the predecessor when it is still stopped (nobody resumed it), so
+    `claude agents` lists only the live end of the chain. Its conversation stays (`csm resume`).
+    Not for a session in a git worktree: `claude rm` deletes the session's worktree."""
+    now = next((a for a in agents if a.get('id') == prev['id']), None)
+    if now and not _live(now) and now.get('cwd') and not _in_worktree(now):
+        subprocess.run(['claude', 'rm', prev['id']], capture_output=True, text=True)
+
+
+def _in_worktree(agent):
+    """True when a `claude agents` row's session works in a linked git worktree. The row's cwd
+    is not enough: for a stopped session it is the folder it was launched in, not the worktree a
+    background session moved into before its first edit; the transcript's latest cwd says."""
+    if worktree_info(agent.get('cwd') or ''):
+        return True
+    sid = agent.get('sessionId') or ''
+    paths = list(PROJECTS_DIR.glob(f"*/{sid}.jsonl")) if re.fullmatch(r'[\w-]+', sid) else []
+    return any(worktree_info(c) for p in paths for c in _transcript_cwds(str(p), tail=262144)[-1:])
+
+
+def _live(a):
+    return bool(a and a.get('id') and a.get('status') and a.get('state') != 'stopped')
+
+
+def _successor_key(name):
+    """The key (name before the colon) of the session a hop of `name` starts."""
+    return _bump_version(_strip_wrapping_quotes(name or '')).split(':')[0].strip()
+
+
+def cmd_attach(prefix, wait=180, first=None):
+    """csm attach TICKET[/N]: attach this terminal to a session and follow its hops. first: the
+    short id of the session to open (csm new / run / resume pass the one they started); without
+    it, the newest live session of the chain. After a hop it opens that session's own successor
+    (the bumped name), never another live session of the ticket; ends when none shows up. /exit
+    in the attached session ends that session and returns to the shell; leaving it (← or
+    Ctrl+Z) keeps it running."""
+    seen, want, after, prev = set(), first, None, None
     try:
         while True:
             head, deadline = None, time.time() + wait
             while time.time() < deadline:
-                head = _chain_head(_agents(), prefix)
+                agents = _agents()
+                if want:
+                    head = next((a for a in agents if a.get('id') == want and _live(a)), None)
+                elif after:
+                    head = next((a for a in agents if _live(a) and (a.get('name') or '').split(':')[0].strip()
+                                 == after), None)
+                else:
+                    head = _chain_head(agents, prefix)
                 if head and head['id'] not in seen:
                     break
                 head = None
@@ -3594,18 +4728,19 @@ def cmd_attach(prefix, wait=180):
             if not head:
                 print(f"csm attach: no new session of {prefix} within {wait:g}s; done.")
                 return
+            if prev:  # the hop is done: the stopped predecessor leaves `claude agents`
+                _tidy_hopped(prev, agents)
             seen.add(head['id'])
             print(f"→ attaching {head.get('name')} ({head['id']})", file=sys.stderr)
             if _attach_until_exit(head):
                 _end_attached(head)
                 return
-            again = _chain_head(_agents(), prefix)
-            if again and again['id'] == head['id']:
+            if _live(next((a for a in _agents() if a.get('id') == head['id']), None)):
                 print(f"csm attach: you left {head.get('name')}; it keeps running (claude attach {head['id']}).")
                 return
             # it stopped: a hop starts its successor before it stops, so that one shows up at once
-            wait = SUCCESSOR_WAIT
-            print(f"→ {head.get('name')} stopped; looking for the next session of {prefix}", file=sys.stderr)
+            want, after, wait, prev = None, _successor_key(head.get('name')), SUCCESSOR_WAIT, head
+            print(f"→ {head.get('name')} stopped; looking for {after}", file=sys.stderr)
     except KeyboardInterrupt:
         print(f"\ncsm attach: stopped waiting for {prefix}.", file=sys.stderr)
 
@@ -3638,7 +4773,8 @@ def complete_tasks(prefix, cwd):
     for conn in _connections():
         for t in _cache_get(conn):
             if t['key'].upper().startswith(prefix.upper()):
-                local = conn == here and (not scope or t.get('project', '').upper() == scope.upper())
+                local = conn == here and (_scopes(scope) == [None] or t.get('project', '').upper()
+                                          in [x.upper() for x in _scopes(scope) if x])
                 out.append((not local, t))
     out.sort(key=lambda x: x[1].get('updated') or '', reverse=True)  # newest first...
     out.sort(key=lambda x: x[0])  # ...and (stable) this folder's project before others
@@ -3662,7 +4798,7 @@ def cmd_refresh_cache():
         try:
             list_tasks(conn, scope, None, 100)
         except TaskSourceError:
-            pass
+            _cache_put(conn, [])  # keep the cached tasks; try again after CACHE_TTL
 
 
 _ZSH_COMPLETION = r'''# csm zsh completion. Add to ~/.zshrc (after compinit):  source <(csm completion zsh)
@@ -3854,12 +4990,15 @@ def main():
     elif cmd == 'profile':
         cmd_profile(args[1:])
     elif cmd == 'worktree':
-        if args[1:2] == ['new']:
-            cmd_worktree_new(args[2:])
-        elif args[1:2] == ['remove']:
-            cmd_worktree_remove(args[2:])
+        sub = {'new': cmd_worktree_new, 'remove': cmd_worktree_remove, 'up': cmd_worktree_up,
+               'down': cmd_worktree_down, 'db': cmd_worktree_db, 'next': cmd_worktree_next}.get(
+            (args[1:2] or [''])[0])
+        if args[1:2] == ['hook']:
+            cmd_worktree_hook()
+        elif sub:
+            sub(args[2:])
         else:
-            print("Usage: csm worktree new TICKET[/N] [DIR]", file=sys.stderr)
+            print("Usage: csm worktree new|remove|up|down|db|next [TICKET[/N]] [DIR]   (csm help)", file=sys.stderr)
             sys.exit(1)
     elif cmd == 'worktrees':
         cmd_worktrees(args[1:])

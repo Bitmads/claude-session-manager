@@ -53,6 +53,11 @@
           "otel_grpc": 46
         }
       },
+      "worktree": {
+        "ports": {"web": 0, "api": 1},
+        "database": true,
+        "redis": true
+      },
       "git": {
         "push": false,
         "changelogs_in_git": true

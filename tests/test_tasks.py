@@ -341,6 +341,29 @@ class TestCompletion(_ConfigCase):
             ccs.complete_tasks("", "/dev/settlemate")
         po.assert_called_once()
 
+    def test_folder_with_several_projects_lists_them_first(self):
+        # a notes vault mixes tracker projects: its scope is a list (crashed with AttributeError)
+        self.seed()
+        with mock.patch.object(ccs, "route", return_value=("yt", ["VIS", "LAB"])), \
+                mock.patch.object(ccs.subprocess, "Popen"):
+            keys = [t["key"] for t in ccs.complete_tasks("", "/notes")]
+        self.assertEqual(keys[0], "VIS-5")
+        self.assertEqual(sorted(keys), ["SET-1", "SET-2", "SET-9", "VIS-5"])
+
+    def test_failed_refresh_waits_for_the_next_interval(self):
+        # a tracker that is down must not start a new refresh on every Tab press
+        self.seed()
+        with mock.patch.object(ccs, "CACHE_TTL", 600), mock.patch.object(ccs, "route", return_value=("yt", None)), \
+                mock.patch.object(ccs, "list_tasks", side_effect=ccs.TaskSourceError("down")), \
+                mock.patch.object(ccs, "_cache_age", wraps=ccs._cache_age):
+            path = ccs._cache_path("yt")
+            data = json.loads(path.read_text())
+            data["ts"] = 0
+            path.write_text(json.dumps(data))
+            ccs.cmd_refresh_cache()
+            self.assertLess(ccs._cache_age("yt"), 600)
+            self.assertIn("VIS-5", json.loads(path.read_text())["tasks"])  # cached tasks are kept
+
     def test_completion_scripts_render(self):
         import io, contextlib
         for shell in ("zsh", "bash"):

@@ -679,6 +679,33 @@ class DataCase(RepoBase):
         self.assertEqual((db["kind"], db["name"], db["port"], db["user"]), ("mysql", "laravel_set_12_1", 3306, "root"))
         self.assertEqual(create.call_args.args[1], "pw3")
 
+    def set_recipe(self, recipe):
+        cfg = json.loads(self.cfg.read_text())
+        cfg["folders"][0]["worktree"] = recipe
+        self.cfg.write_text(json.dumps(cfg))
+        ccs._CONFIG = None
+
+    def test_env_recipe_sets_per_worktree_keys_in_the_named_files(self):
+        # visited.to: REDIS_NAMESPACE keeps two stacks on one Redis apart (queues included)
+        self.set_recipe({"env": {".env": {"REDIS_NAMESPACE": "vto:development-{ticket}-{n}"},
+                                 "backend/.env.test": {"REDIS_NAMESPACE": "vto:test-{ticket}-{n}"}}})
+        code, out = self.run_cmd(ccs.cmd_worktree_new, ["SET-14", str(self.repo)])
+        self.assertEqual(code, 0, out)
+        wt = self.root / "app" / "SET-14" / "1"
+        self.assertTrue((wt / ".env").read_text().endswith("REDIS_NAMESPACE=vto:development-SET-14-1\n"))
+        self.assertEqual((wt / "backend" / ".env.test").read_text(), "PORT=2\nREDIS_NAMESPACE=vto:test-SET-14-1\n")
+        (wt / ".env").write_text("REDIS_NAMESPACE=old\nX=1\n")  # an existing key is replaced in place
+        self.run_cmd(ccs.cmd_worktree_db, [str(wt)])
+        self.assertEqual((wt / ".env").read_text(), "REDIS_NAMESPACE=vto:development-SET-14-1\nX=1\n")
+        self.assertNotIn("REDIS_NAMESPACE", (self.repo / ".env").read_text())  # main checkout untouched
+
+    def test_profile_check_validates_the_env_recipe(self):
+        self.set_recipe({"env": {"../escape/.env": {"K": "v"}, "ok/.env": {"bad key": "v", "K": "{nope}"}}})
+        problems = " ".join(ccs.check_profiles())
+        self.assertIn("../escape/.env", problems)
+        self.assertIn("bad key", problems)
+        self.assertIn("{nope}", problems)
+
     def test_new_applies_the_recipe(self):
         cfg = json.loads(self.cfg.read_text())
         cfg["folders"][0]["worktree"] = {"database": True, "redis": True}

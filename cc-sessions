@@ -2633,7 +2633,8 @@ def cmd_connections():
 # Top level: "vault" (notes root), "me" ({"github": LOGIN, "git_emails": [...]}).
 
 PROFILE_KEYS = {'path', 'name', 'connection', 'scope', 'chat', 'notes', 'ports', 'git', 'worktree'}
-WORKTREE_KEYS = {'ports', 'database', 'redis'}
+WORKTREE_KEYS = {'ports', 'database', 'redis', 'env'}
+ENV_RECIPE_FIELDS = {'ticket', 'n', 'name'}  # {ticket}-{n} of branch TICKET/N; {name}: the folder's name
 GIT_KEYS = {'push': False, 'changelogs_in_git': True}
 PORTS_FILE = '.env.ports'
 
@@ -2792,6 +2793,24 @@ def check_profiles():
                 elif wp and set(wp) - svc:
                     problems.append(f"{where}: worktree.ports names {', '.join(sorted(set(wp) - svc))}, "
                                     f"not in its port block")
+                we = wt.get("env")
+                if we is not None and not isinstance(we, dict):
+                    problems.append(f"{where}: worktree.env maps env files to {{KEY: value}}")
+                for f, keys in (we or {}).items() if isinstance(we, dict) else ():
+                    parts = pathlib.PurePath(f).parts
+                    if os.path.isabs(f) or ".." in parts or not parts or not parts[-1].startswith(".env"):
+                        problems.append(f"{where}: worktree.env file {f!r} must be a relative .env* path in the repo")
+                    if not isinstance(keys, dict):
+                        problems.append(f"{where}: worktree.env.{f} must map KEY to a value")
+                        continue
+                    for k, v in keys.items():
+                        if not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', k):
+                            problems.append(f"{where}: worktree.env.{f} has the bad key {k!r}")
+                        bad = set(re.findall(r'\{(\w*)\}', v)) - ENV_RECIPE_FIELDS if isinstance(v, str) else None
+                        if bad is None or bad or "\n" in v:
+                            problems.append(f"{where}: worktree.env.{f}.{k} may use only "
+                                            f"{', '.join('{' + x + '}' for x in sorted(ENV_RECIPE_FIELDS))}"
+                                            f"{' (not ' + ', '.join('{' + x + '}' for x in sorted(bad)) + ')' if bad else ''}")
         for k, v in (e.get("git") or {}).items():
             if k not in GIT_KEYS:
                 problems.append(f"{where}: unknown git key {k!r}")
@@ -3056,6 +3075,9 @@ def cmd_worktree_new(args):
         _print_data_setup(changed, redis_n, dbs)
         if dbs:
             print("          create them (empty): csm worktree db --create")
+    if recipe.get("env"):
+        set_keys = _apply_env_recipe(wt["path"], wt["branch"], recipe["env"])
+        print("Env keys: " + ("; ".join(f"{f} ({', '.join(k)})" for f, k in set_keys.items()) or "none set"))
     print(f"Session:  {ticket}/{wt['ns']}.001")
     print(f"Ports:    csm worktree up before starting servers (lends a port slot)")
     print(f"Start:    cd {shlex.quote(str(wt['path']))} && csm new {ticket}/{wt['ns']}")
@@ -3745,6 +3767,43 @@ def _setup_worktree_data(repo, path, branch, want_db=True, want_redis=True):
     return changed, redis_n, list(uniq.values())
 
 
+def _apply_env_recipe(path, branch, env):
+    """The profile's worktree.env: {".env file": {KEY: "value with {ticket} {n} {name}"}} set in
+    the worktree's own copy of each file (the line replaced, or added at the end; a file that is
+    not in the worktree is skipped). Returns {file: [keys]}."""
+    m = _TICKET_SPEC_RE.match(branch or "")
+    fields = {"ticket": m.group(1) if m else "", "n": (m.group(2) or "") if m else "",
+              "name": os.path.basename(str(path))}
+    changed = {}
+    for rel, keys in (env or {}).items():
+        f = pathlib.Path(path, rel)
+        parts = pathlib.PurePath(rel).parts
+        if os.path.isabs(rel) or ".." in parts or not f.is_file():
+            continue
+        text = f.read_text()
+        lines = text.splitlines(keepends=True)
+        done = []
+        for key, tpl in keys.items():
+            value = re.sub(r'\{(\w+)\}', lambda x: fields.get(x.group(1), x.group(0)), str(tpl))
+            hit = next((i for i, ln in enumerate(lines)
+                        if (lambda mm: mm and mm.group(2) == key)(_ENV_LINE_RE.match(ln.rstrip("\r\n")))), None)
+            if hit is not None:
+                mm = _ENV_LINE_RE.match(lines[hit].rstrip("\r\n"))
+                new = mm.group(1) + value + mm.group(4) + lines[hit][len(lines[hit].rstrip("\r\n")):]
+                if new != lines[hit]:
+                    lines[hit] = new
+                    done.append(key)
+            else:
+                if lines and not lines[-1].endswith("\n"):
+                    lines[-1] += "\n"
+                lines.append(f"{key}={value}\n")
+                done.append(key)
+        if done:
+            f.write_text("".join(lines))
+            changed[rel] = done
+    return changed
+
+
 def _release_redis(repo, path):
     with _SlotState() as st:
         st.repo(repo)["redis"].pop(str(path), None)
@@ -3808,9 +3867,13 @@ def _print_data_setup(changed, redis_n, dbs):
 def cmd_worktree_db(args):
     """csm worktree db [TICKET/N] [DIR] [--create]: own database names and Redis DB number in the
     worktree's env files; --create makes the missing databases (empty) in their Docker container."""
-    repo, _, path, branch = _resolve_worktree("db", args)
+    repo, entry, path, branch = _resolve_worktree("db", args)
     changed, redis_n, dbs = _setup_worktree_data(repo, path, branch)
     _print_data_setup(changed, redis_n, dbs)
+    env = (entry.get("worktree") or {}).get("env")
+    if env:
+        set_keys = _apply_env_recipe(path, branch, env)
+        print("Env keys:  " + ("; ".join(f"{f} ({', '.join(k)})" for f, k in set_keys.items()) or "already set"))
     if '--create' in args:
         files = _worktree_env_files(path, repo)
         for d in dbs:

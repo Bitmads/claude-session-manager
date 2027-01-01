@@ -46,6 +46,9 @@ PIPELINE = {
         "handoff": ["What changed", "Proof", "Tests", "Risks", "Deploy and verify", "Open items"],
     },
     "permission_mode": "auto",
+    # A report `next` cannot accept (missing, no verdict line, a missing heading, QA without
+    # proof) goes back to its stage this many times to be fixed before the chain stops.
+    "report_fixes": 2,
 }
 VERDICT_RE = re.compile(r"^VERDICT:\s*(done|blocked|redo)\s*$")
 
@@ -265,13 +268,16 @@ COMMAND_BLOCK_RE = re.compile(r"```[^\n]*\n(.*?)```", re.S)
 
 
 def _command_blocks(body):
-    """[(commands, exit codes)] of the fenced blocks in body that hold a `$ command` line."""
+    """[(commands, exit codes, expected exit)] of the fenced blocks in body that hold a `$ command`
+    line. expected: the N of an `expected: exit N` line (a RED proof: the new test failing on the
+    old code), else 0."""
     out = []
     for block in COMMAND_BLOCK_RE.findall(body):
         cmds = [ln[2:].strip() for ln in block.splitlines() if ln.startswith("$ ")]
         codes = [int(c) for c in re.findall(r"(?mi)^exit\s+(\d+)\s*$", block)]
+        want = re.search(r"(?mi)^expected:\s*exit\s+(\d+)\s*$", block)
         if cmds:
-            out.append((cmds, codes))
+            out.append((cmds, codes, int(want.group(1)) if want else 0))
     return out
 
 
@@ -283,13 +289,14 @@ def qa_proof_problems(text, verdict):
     blocks = _command_blocks(_section(text, "Results"))
     if not blocks:
         problems.append("Results has no command block (```, a `$ command` line, its output, `exit N`)")
-    elif any(not codes for _, codes in blocks):
+    elif any(not codes for _, codes, _ in blocks):
         problems.append("a command block under Results has no `exit N` line")
     elif verdict == "done":
-        failed = [c[0] for c, codes in blocks if any(codes)]
+        failed = [c[0] for c, codes, want in blocks if any(x != want for x in codes)]
         if failed:
-            problems.append(f"VERDICT: done, but these commands exited non-zero: {', '.join(failed)}")
-        if len({c for cmds, _ in blocks for c in cmds}) < 2:
+            problems.append(f"VERDICT: done, but these commands did not exit as expected: {', '.join(failed)} "
+                            f"(a RED proof that should fail carries the line `expected: exit N`)")
+        if len({c for cmds, _, want in blocks if want == 0 for c in cmds}) < 2:
             problems.append("Results shows fewer than two commands (the full test suite and the real build)")
     if verdict == "done" and not re.search(r"\d+(?:\.\d+)?\s*%", _section(text, "Coverage")):
         problems.append("Coverage has no coverage percentage (run the project's coverage tool)")
@@ -297,32 +304,33 @@ def qa_proof_problems(text, verdict):
 
 
 def read_verdict(sdir, entry):
-    """(verdict, reason): verdict is done|redo from a valid report, else blocked with why."""
+    """(verdict, reason, fixable): verdict is done|redo from a valid report, else blocked with
+    why; fixable when the report itself is at fault (the stage can correct it and try again)."""
     path = sdir / entry["report"]
     if not path.is_file():
-        return "blocked", f"report missing: {path}"
+        return "blocked", f"report missing: {path}", True
     text = path.read_text()
     m = VERDICT_RE.match(text.split("\n", 1)[0].strip())
     if not m:
-        return "blocked", f"first line of {path} is not `VERDICT: done|blocked|redo`"
+        return "blocked", f"first line of {path} is not `VERDICT: done|blocked|redo`", True
     missing = _missing_sections(text, entry["stage"])
     if missing:
-        return "blocked", f"{path} lacks the section(s): {', '.join(missing)}"
+        return "blocked", f"{path} lacks the section(s): {', '.join(missing)}", True
     if m.group(1) == "blocked":
-        return "blocked", f"the {entry['stage']} stage is blocked: see {path}"
+        return "blocked", f"the {entry['stage']} stage is blocked: see {path}", False
     if m.group(1) == "redo" and entry["stage"] not in PIPELINE["redo_to"]:
-        return "blocked", f"the {entry['stage']} stage cannot answer redo: see {path}"
+        return "blocked", f"the {entry['stage']} stage cannot answer redo: see {path}", True
     if entry["stage"] == "qa":
         problems = qa_proof_problems(text, m.group(1))
         if problems:
-            return "blocked", f"{path} does not prove `VERDICT: {m.group(1)}`: {'; '.join(problems)}"
-    return m.group(1), ""
+            return "blocked", f"{path} does not prove `VERDICT: {m.group(1)}`: {'; '.join(problems)}", True
+    return m.group(1), "", False
 
 
 def decide(st, sdir):
     """('next', stage, feedback) | ('finish', None, None) | ('stop', None, reason)."""
     cur = st["stages"][-1]
-    verdict, reason = read_verdict(sdir, cur)
+    verdict, reason, _ = read_verdict(sdir, cur)
     cur["verdict"] = verdict
     if verdict == "blocked":
         return "stop", None, reason
@@ -382,6 +390,14 @@ def next(session_id, state=None):
                f"({st['stages'][-1]['name'] if st['stages'] else 'none'}, {st['status']}); nothing done")
         print(f"csm pipeline next: {msg}", file=sys.stderr)
         _notify(msg)
+        sys.exit(1)
+    cur = st["stages"][-1]
+    _, reason, fixable = read_verdict(sdir, cur)
+    if fixable and cur.get("fixes", 0) < PIPELINE["report_fixes"]:
+        cur["fixes"] = cur.get("fixes", 0) + 1
+        _save(sdir, st)
+        print(f"csm pipeline next: report not accepted ({cur['fixes']} of {PIPELINE['report_fixes']}): {reason}. "
+              f"Fix {sdir / cur['report']} and run this same command again.", file=sys.stderr)
         sys.exit(1)
     action, stage, extra = decide(st, sdir)
     if action == "stop":

@@ -29,3 +29,5 @@ Write your report to {report_path}. Its FIRST line must be exactly one of:
     {next_command}
 
    It reads your report, starts the next stage and ends this session. Do nothing after it.
+   If it answers "report not accepted", fix your report exactly as it says (never change the
+   verdict to get past a check you did not pass) and run the same command again.

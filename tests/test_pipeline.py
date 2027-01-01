@@ -200,9 +200,19 @@ class Pipeline(_PipelineBase):
         self.step("done")
         self.assertEqual(self.current()["stage"], "handoff")
 
+    def step_past_fixes(self, verdict="done", **kw):
+        """A report next cannot accept goes back to the stage report_fixes times (running, no new
+        stage, a "not accepted" answer); the next try stops the chain."""
+        for i in range(pipeline.PIPELINE["report_fixes"]):
+            out = self.step(verdict, **kw)
+            self.assertIn("report not accepted", out)
+            self.assertEqual(self.state()["status"], "running")
+            self.assertFalse(any(c.startswith("--bg") for c in self.calls()))
+        return self.step(verdict, **kw)
+
     def assert_qa_blocked(self, verdict, proof, words):
         self.run_to("qa")
-        self.step(verdict, proof=proof)
+        self.step_past_fixes(verdict, proof=proof)
         st = self.state()
         self.assertEqual(st["status"], "stopped")
         self.assertEqual(st["stages"][-1]["stage"], "qa")
@@ -277,26 +287,47 @@ class Pipeline(_PipelineBase):
     def test_missing_report_is_blocked(self):
         self.started()
         self.as_current_session()
-        self.quiet(pipeline.next, SID)
+        for _ in range(pipeline.PIPELINE["report_fixes"] + 1):
+            self.quiet(pipeline.next, SID)
         self.assertEqual(self.state()["status"], "stopped")
         self.assertIn("missing", (self.state_dir / "STOPPED.md").read_text())
 
     def test_verdict_must_be_the_first_line(self):
         self.started()
-        self.step("done", first_line="All finished. VERDICT: done")
+        self.step_past_fixes("done", first_line="All finished. VERDICT: done")
         self.assertEqual(self.state()["status"], "stopped")
         self.assertEqual(len(self.state()["stages"]), 1)
 
     def test_missing_section_is_blocked(self):
         self.started()
-        self.step("done", sections=["Plan"])
+        self.step_past_fixes("done", sections=["Plan"])
         self.assertEqual(self.state()["status"], "stopped")
         self.assertIn("Files", (self.state_dir / "STOPPED.md").read_text())
 
     def test_redo_from_a_stage_that_cannot_send_back_is_blocked(self):
         self.run_to("develop")
-        self.step("redo")
+        self.step_past_fixes("redo")
         self.assertEqual(self.state()["status"], "stopped")
+
+    def test_a_report_fixed_after_not_accepted_moves_on(self):
+        # live TEST-24: QA listed its RED proof as a failing block; it could fix the report, but
+        # the chain had already stopped
+        self.run_to("qa")
+        out = self.step("done", proof=dict(self.QA_PROOF, Coverage="looks good"))
+        self.assertIn("report not accepted (1 of 2)", out)
+        self.assertEqual(self.current()["stage"], "qa")
+        self.step("done")
+        self.assertEqual(self.current()["stage"], "handoff")
+
+    def test_a_red_proof_block_with_its_expected_exit_is_fine(self):
+        red = self.QA_PROOF["Results"] + ("\n\n```\n$ node --test (old src/math.js)\nSyntaxError: no export multiply\n"
+                                          "expected: exit 1\nexit 1\n```")
+        self.run_to("qa")
+        self.step("done", proof=dict(self.QA_PROOF, Results=red))
+        self.assertEqual(self.current()["stage"], "handoff")
+        unmarked = red.replace("expected: exit 1\n", "")
+        self.assertIn("did not exit as expected", " ".join(pipeline.qa_proof_problems(
+            "VERDICT: done\n## Results\n" + unmarked + "\n## Coverage\n90 %\n## Goal check\nok\n", "done")))
 
     def test_handoff_done_finishes_and_ends_the_session(self):
         self.run_to("handoff")

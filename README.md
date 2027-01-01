@@ -195,7 +195,11 @@ main's) in `REDIS_DB` keys and local `redis://` URLs. `--create` makes the missi
 databases, empty, inside the Docker container that publishes their port (no
 client on the host; the password goes by variable name, never on a command line).
 Set `"worktree": {"database": true, "redis": true}` in the profile to have
-`csm worktree new` do the renaming by itself.
+`csm worktree new` do the renaming by itself. For apps that keep stacks apart
+another way, `"worktree": {"env": {"backend/.env": {"REDIS_NAMESPACE":
+"app:development-{ticket}-{n}"}}}` sets those keys in the worktree's own copy of
+each file (`{ticket}`, `{n}` from branch `TICKET/N`, `{name}` = folder name), on
+`csm worktree new` and again on `csm worktree db`.
 
 **Next round.** `csm worktree next` refuses with uncommitted files, commits that
 are not pushed or merged, or another process working in the folder; otherwise it
@@ -364,8 +368,10 @@ action. `next` decides only from files: the report must exist, start with a vali
 verdict and contain the required headings, or the stage counts as blocked. A QA
 report must also prove itself: under Results every command as a fenced block
 (`$ command`, its real output, `exit N`), and for `VERDICT: done` at least the test
-suite and the build, all `exit 0`, plus coverage percentages under Coverage;
-without them `next` stops the chain as blocked. It then
+suite and the build, all `exit 0` (a block meant to fail, like a RED proof, says
+`expected: exit N`), plus coverage percentages under Coverage. A report `next`
+cannot accept goes back to its stage ("report not accepted: ..."; the stage fixes
+it and runs `next` again) up to 2 times before the chain stops as blocked. It then
 starts the next stage (session number + 1, stage name in brackets) and ends the
 current session. A blocked stage, a bad report or a guard (3 plan rounds, 3 develop
 rounds, 12 stage sessions; see `PIPELINE` in `csm_pipeline.py`) stops the chain:

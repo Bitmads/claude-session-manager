@@ -162,7 +162,7 @@ def _launch(st, sdir, stage, feedback=None):
     prompt = _prompt(st, sdir, entry, feedback)
     (sdir / f"{n:02d}-{stage}.prompt.md").write_text(prompt)
     r = subprocess.run(["claude", "--bg", "-n", entry["name"], "--permission-mode",
-                        PIPELINE["permission_mode"], prompt],
+                        PIPELINE["permission_mode"]] + _ccs()._task_flags(entry["name"], "-pipeline") + [prompt],
                        cwd=st["cwd"], capture_output=True, text=True)
     if r.returncode != 0:
         st["stages"].pop()

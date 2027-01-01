@@ -287,8 +287,19 @@ csm resume SET-123                                      # after /exit in an old 
                                                         # in the background (same conversation, id, name), attach
 ```
 
+**One task list per chain.** Every session csm starts for `SET-123/1.S` (new,
+run, hop, resume) gets Claude Code's `CLAUDE_CODE_TASK_LIST_ID=csm-SET-123-1`,
+so the task list (Ctrl+T) the last session kept is the next session's list; the
+hop prompt tells it to run TaskList first. It goes in `--settings`, because a
+`claude --bg` session ignores the caller's environment. A session that still had
+its own list (started before this, or without csm) hands it over at its first
+hop. Pipeline stages share `csm-SET-123-1-pipeline`. Known Claude Code issues:
+completed tasks can disappear from a named list
+([#78147](https://claudeissues.com/issue/78147-completed-tasks-are-silently-deleted-from-persistent-claude-code-task-list-id-ta));
+interactive `claude` sessions have no Task tools, so this covers background sessions.
+
 `csm hop --bg` starts the next session as a Claude Code background session
-(`claude --bg`, the folder the session started in, bumped name, `--permission-mode auto` or `--mode X`)
+(`claude --bg`, the session's worktree or start folder, bumped name, `--permission-mode auto` or `--mode X`)
 whose first line reads `──── hop: SET-123/1.003 → SET-123/1.004 at HH:MM ────`,
 then ends the session that hops: a background session with `claude stop`, a
 terminal session with SIGTERM (both run the SessionEnd hooks). `csm attach`

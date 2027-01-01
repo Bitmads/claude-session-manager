@@ -60,6 +60,10 @@ Sections, in this order (write "none" rather than dropping a section):
    progress and exactly where it stopped (file, function, step).
 3. **Next steps**: ordered and concrete, each with the file or command it
    involves. Mark which ones need the user's input or approval.
+   If this session has a task list (Ctrl+T, TaskList), first bring every
+   task's status up to date with TaskUpdate (finished ones completed, the
+   current one in progress, new open items added): the next session of the
+   chain gets the same list from csm, so it must be true.
 4. **Required reading**: the files the next session must read before acting,
    with one line on why each matters.
 5. **Key files and locations**: absolute paths of code, config, data, and

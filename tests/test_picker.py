@@ -411,7 +411,7 @@ class PickerFlow(unittest.TestCase):
     def test_enter_in_foreground_mode_is_plain_claude_resume(self):
         calls = self.pick({"session_id": "S1", "title": "SET-7/2.003: Saves", "cwd": "/tmp"},
                           {"CSM_FOREGROUND": "1"})
-        self.assertEqual(calls, [("exec", ["claude", "--resume", "S1"])])
+        self.assertEqual(calls, [("exec", ["claude", "--resume", "S1", "--settings", '{"env": {"CLAUDE_CODE_TASK_LIST_ID": "csm-SET-7-2"}}'])])
 
     def test_alt_h_hops_in_the_background_and_attaches_the_new_session(self):
         src = {"session_id": "S1", "title": "SET-7/2.003: Saves", "cwd": "/tmp"}

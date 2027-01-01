@@ -144,6 +144,7 @@ class Pipeline(_PipelineBase):
         call = self.calls()[0]
         self.assertTrue(call.startswith(f"--bg -n {name} --permission-mode auto "), call)
         self.assertIn(str(self.state_dir / self.current()["report"]), call)
+        self.assertIn('"CLAUDE_CODE_TASK_LIST_ID": "csm-SET-7-2-pipeline"', call)  # its own list, not the chain's
         self.assertIn("pipeline next", call)
         prompt = (self.state_dir / "01-plan.prompt.md").read_text()
         self.assertNotRegex(prompt, r"\{[a-z_]+\}")

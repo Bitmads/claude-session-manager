@@ -27,6 +27,9 @@ if [ "$1" = "agents" ]; then cat "$FAKE_AGENTS"; fi
 """
 
 
+TASKS_FLAG = '--settings {"env": {"CLAUDE_CODE_TASK_LIST_ID": "csm-SET-7-2"}}'
+
+
 class AutoHop(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -61,7 +64,8 @@ class AutoHop(unittest.TestCase):
         self.agents([{"id": "abcdef12", "kind": "background", "sessionId": self.match["session_id"],
                       "name": self.match["title"], "status": "idle"}])
         out, calls = self.run_hop(handoff=None)
-        self.assertTrue(calls[0].startswith("--bg -n SET-7/2.004: Saves --permission-mode auto ──── hop:"))
+        self.assertTrue(calls[0].startswith("--bg -n SET-7/2.004: Saves --permission-mode auto "
+                                            + TASKS_FLAG + " ──── hop:"), calls[0])
         self.assertIn("Read the previous session transcript at /x/abcdef12.jsonl", calls[0])
         self.assertEqual(calls[-1], "stop abcdef12")
         self.assertIn("beef1234", out)
@@ -91,7 +95,7 @@ class AutoHop(unittest.TestCase):
 
     def test_hop_prompt_starts_with_a_visible_hop_line(self):
         _, calls = self.run_hop()
-        self.assertRegex(calls[0], r"--permission-mode auto ──── hop: SET-7/2\.003 → SET-7/2\.004 at \d\d:\d\d ────")
+        self.assertRegex(calls[0], r"--permission-mode auto --settings \{.*\} ──── hop: SET-7/2\.003 → SET-7/2\.004 at \d\d:\d\d ────")
 
     def test_run_starts_a_chain_and_attaches_to_it(self):
         watched = []
@@ -104,7 +108,8 @@ class AutoHop(unittest.TestCase):
         finally:
             ccs.cmd_attach = orig
         calls = self.log.read_text().splitlines()
-        self.assertEqual(calls[0], "--bg -n SET-9/1.001: Long job --permission-mode auto Do the long job")
+        self.assertEqual(calls[0], '--bg -n SET-9/1.001: Long job --permission-mode auto '
+                                   '--settings {"env": {"CLAUDE_CODE_TASK_LIST_ID": "csm-SET-9-1"}} Do the long job')
         self.assertEqual(watched, [("SET-9/1", "beef1234")])  # the started session, not the newest of SET-9/1
 
     def test_new_session_starts_in_background_and_is_attached(self):
@@ -117,7 +122,8 @@ class AutoHop(unittest.TestCase):
                 ccs._start_new("SET-9/2.001: New thing")
         finally:
             ccs.cmd_attach = orig
-        self.assertEqual(self.log.read_text().splitlines()[0], "--bg -n SET-9/2.001: New thing --permission-mode auto")
+        self.assertEqual(self.log.read_text().splitlines()[0],
+                         "--bg -n SET-9/2.001: New thing --permission-mode auto --settings {\"env\": {\"CLAUDE_CODE_TASK_LIST_ID\": \"csm-SET-9-2\"}}")
         self.assertEqual(watched, [("SET-9/2", "beef1234")])
 
     def test_new_session_in_foreground_when_asked(self):
@@ -129,7 +135,7 @@ class AutoHop(unittest.TestCase):
                 ccs._start_new("SET-9/2.001: New thing", foreground=True)
         finally:
             ccs.os.execvp = orig
-        self.assertEqual(seen, [["claude", "-n", "SET-9/2.001: New thing"]])
+        self.assertEqual(seen, [["claude", "-n", "SET-9/2.001: New thing", "--settings", '{"env": {"CLAUDE_CODE_TASK_LIST_ID": "csm-SET-9-2"}}']])
 
     def resume(self, agents):
         self.agents(agents)
@@ -151,7 +157,8 @@ class AutoHop(unittest.TestCase):
 
     def test_resume_an_ended_terminal_session_in_the_background_with_its_name(self):
         out, calls, attached = self.resume([])
-        self.assertEqual(calls, [f"--bg --resume {self.match['session_id']} -n SET-7/2.003: Saves --permission-mode auto"])
+        self.assertEqual(calls, [f"--bg --resume {self.match['session_id']} -n SET-7/2.003: Saves --permission-mode auto "
+                                 + TASKS_FLAG])
         self.assertEqual(attached, [("SET-7/2", "beef1234")])
 
     def test_resume_a_stopped_background_session_without_flags(self):
@@ -220,6 +227,30 @@ class AutoHop(unittest.TestCase):
         # another repo's worktree, or none: the start folder as before
         self.assertEqual(ccs._hop_folder({"start_cwd": str(t), "cwd": str(wt)}), str(t))
         self.assertEqual(ccs._hop_folder({"start_cwd": str(repo), "cwd": str(repo / "x")}), str(repo))
+
+    def test_a_chain_shares_one_task_list_and_the_first_hop_carries_the_old_one(self):
+        # Peter 2026-12-31 17:02: the task list (Ctrl+T) got lost at every hop. Claude Code shares a
+        # list through CLAUDE_CODE_TASK_LIST_ID; a background session ignores the caller's
+        # environment (live test), so it goes in --settings
+        tasks = pathlib.Path(self.tmp.name) / "tasks"
+        old = tasks / "session-abcdef12"
+        old.mkdir(parents=True)
+        (old / "1.json").write_text('{"id": "1", "subject": "alpha", "status": "in_progress"}')
+        orig = ccs.TASKS_DIR
+        ccs.TASKS_DIR = tasks
+        try:
+            self.agents([])
+            out, calls = self.run_hop()
+            self.assertIn(TASKS_FLAG, calls[0])
+            self.assertIn("TaskList", calls[0])  # the successor is told to pick the list up
+            self.assertEqual(json.loads((tasks / "csm-SET-7-2" / "1.json").read_text())["subject"], "alpha")
+            (old / "1.json").write_text('{"id": "1", "subject": "stale", "status": "pending"}')
+            self.run_hop()  # the chain's own list is never overwritten
+            self.assertEqual(json.loads((tasks / "csm-SET-7-2" / "1.json").read_text())["subject"], "alpha")
+        finally:
+            ccs.TASKS_DIR = orig
+        self.assertEqual(ccs._task_flags("Fix the login page"), [])
+        self.assertIn("csm-SET-7-2-pipeline", " ".join(ccs._task_flags("SET-7/2.003: x [qa]", "-pipeline")))
 
     def test_hop_and_resume_stop_clearly_when_the_folder_is_gone(self):
         self.match["start_cwd"] = self.match["cwd"] = "/nonexistent/worktrees/SET-7/2"

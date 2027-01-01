@@ -2099,7 +2099,7 @@ def cmd_pick():
     if cwd:
         print(f"{C_DIM}  dir:     {cwd}{C_RESET}")
 
-    cmd_args = ['claude', '--resume', sid]
+    cmd_args = ['claude', '--resume', sid] + _task_flags(selected.get('title') or '')
     if cwd and os.path.isdir(cwd):
         os.chdir(cwd)
     os.execvp('claude', cmd_args)
@@ -4177,9 +4177,9 @@ def _start_new(full_title, foreground=None):
     if foreground is None:
         foreground = _foreground()
     if foreground:
-        os.execvp('claude', ['claude', '-n', full_title])
+        os.execvp('claude', ['claude', '-n', full_title] + _task_flags(full_title))
         return
-    r = subprocess.run(['claude', '--bg', '-n', full_title, '--permission-mode', 'auto'],
+    r = subprocess.run(['claude', '--bg', '-n', full_title, '--permission-mode', 'auto'] + _task_flags(full_title),
                        capture_output=True, text=True)
     if r.returncode != 0:
         print(f"csm: could not start {full_title}: {(r.stderr or r.stdout).strip()}", file=sys.stderr)
@@ -4313,6 +4313,43 @@ def _bump_version(title):
     return f"{key} - v002"
 
 
+TASKS_DIR = CLAUDE_DIR / "tasks"
+
+
+def _task_list_id(title, suffix=''):
+    """The task list a chain TICKET/N shares (Claude Code's CLAUDE_CODE_TASK_LIST_ID, a folder in
+    ~/.claude/tasks/): csm-TICKET-N, or None for a title that is not TICKET/N.S."""
+    g = _parse_title(_strip_wrapping_quotes(title or '')) or {}
+    if not (g.get('ticket') and str(g.get('phase') or '').isdigit()):
+        return None
+    return re.sub(r'[^A-Za-z0-9-]+', '-', f"csm-{g['ticket']}-{int(g['phase'])}{suffix}")
+
+
+def _task_flags(title, suffix=''):
+    """The flags that give every session of a chain one task list (Ctrl+T), so a hop keeps it.
+    Through --settings: a `claude --bg` session ignores the caller's environment (live test
+    2026-12-31, Claude Code 2.1.358), while a settings env entry reaches it."""
+    tid = _task_list_id(title, suffix)
+    return ['--settings', json.dumps({"env": {"CLAUDE_CODE_TASK_LIST_ID": tid}})] if tid else []
+
+
+def _carry_tasks(session_id, title):
+    """A session that still had its own task list (session-<first 8 of its id>: started without
+    csm's flag, e.g. before this existed) hands it to its chain's list at its first hop. The
+    chain's list is never overwritten. Returns the number of tasks copied."""
+    tid = _task_list_id(title)
+    if not tid or not session_id:
+        return 0
+    dest, src = TASKS_DIR / tid, TASKS_DIR / f"session-{session_id[:8]}"
+    files = sorted(src.glob("*.json")) if src.is_dir() else []
+    if not files or (dest.is_dir() and any(dest.glob("*.json"))):
+        return 0
+    dest.mkdir(parents=True, exist_ok=True)
+    for f in files:
+        shutil.copy2(f, dest / f.name)
+    return len(files)
+
+
 def _hop_prompt(title, session_id, transcript, handoff=None, message=None):
     """Opening prompt for the continuation session.
 
@@ -4328,6 +4365,9 @@ def _hop_prompt(title, session_id, transcript, handoff=None, message=None):
     )
     if handoff:
         prompt += f'Also read the handoff document written at the end of that session: {handoff}. '
+    if _task_list_id(title):
+        prompt += ('Your task list (Ctrl+T) is the previous session\'s: run TaskList first, carry it on '
+                   'and keep it current with TaskUpdate. ')
     prompt += 'Continue where we left off.'
     if message:
         prompt += f'\n\nMessage from the user for this session:\n{message}'
@@ -4419,7 +4459,9 @@ def _hop_session(match, dry_run=False, handoff=None, message=None, background=Fa
         new_key = new_title.split(':')[0].strip()
         # The first line the new session shows: where the hop happened.
         line = f"──── hop: {old_key} → {new_key} at {datetime.now().strftime('%H:%M')} ────\n"
-        r = subprocess.run(['claude', '--bg', '-n', new_title, '--permission-mode', mode, line + prompt],
+        _carry_tasks(match.get('session_id') or '', new_title)
+        r = subprocess.run(['claude', '--bg', '-n', new_title, '--permission-mode', mode] + _task_flags(new_title)
+                           + [line + prompt],
                            cwd=cwd, capture_output=True, text=True)
         if r.returncode != 0:
             print(f"csm: could not start {new_title}: {(r.stderr or r.stdout).strip()}", file=sys.stderr)
@@ -4446,7 +4488,8 @@ def _hop_session(match, dry_run=False, handoff=None, message=None, background=Fa
         if copied:
             print('# copied to clipboard', file=sys.stderr)
     else:
-        os.execvp('claude', ['claude', '-n', new_title, prompt])
+        _carry_tasks(match.get('session_id') or '', new_title)
+        os.execvp('claude', ['claude', '-n', new_title] + _task_flags(new_title) + [prompt])
 
 
 def _chain_prefix(title):
@@ -4544,7 +4587,7 @@ def _resume_session(match, query=None):
         _need_folder(cwd, title)
         # a stopped background session keeps its own options: flags would start a copy
         cmd = ['claude', '--bg', '--resume', sid] if me and me.get('kind') == 'background' else \
-            ['claude', '--bg', '--resume', sid, '-n', title, '--permission-mode', 'auto']
+            ['claude', '--bg', '--resume', sid, '-n', title, '--permission-mode', 'auto'] + _task_flags(title)
         r = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True)
         if r.returncode != 0:
             print(f"csm: could not resume {title}: {(r.stderr or r.stdout).strip()}", file=sys.stderr)
@@ -4566,7 +4609,8 @@ def cmd_run(args):
         print(f'csm run: {title!r} is not a session name. Usage: csm run "TICKET/N.S: Title" ["first prompt"]',
               file=sys.stderr)
         sys.exit(1)
-    cmd = ['claude', '--bg', '-n', title, '--permission-mode', 'auto'] + ([args[1]] if len(args) > 1 else [])
+    cmd = ['claude', '--bg', '-n', title, '--permission-mode', 'auto'] + _task_flags(title) + \
+        ([args[1]] if len(args) > 1 else [])
     r = subprocess.run(cmd, capture_output=True, text=True)
     if r.returncode != 0:
         print(f"csm: could not start {title}: {(r.stderr or r.stdout).strip()}", file=sys.stderr)

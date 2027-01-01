@@ -694,9 +694,12 @@ class DataCase(RepoBase):
         wt = self.root / "app" / "SET-14" / "1"
         self.assertTrue((wt / ".env").read_text().endswith("REDIS_NAMESPACE=vto:development-SET-14-1\n"))
         self.assertEqual((wt / "backend" / ".env.test").read_text(), "PORT=2\nREDIS_NAMESPACE=vto:test-SET-14-1\n")
-        (wt / ".env").write_text("REDIS_NAMESPACE=old\nX=1\n")  # an existing key is replaced in place
+        (wt / ".env").write_text("REDIS_NAMESPACE=old\nX=1\nDB_NAME=visited\nREDIS_DB=0\n")
         self.run_cmd(ccs.cmd_worktree_db, [str(wt)])
-        self.assertEqual((wt / ".env").read_text(), "REDIS_NAMESPACE=vto:development-SET-14-1\nX=1\n")
+        # the key is replaced in place; a recipe without database/redis leaves those alone
+        # (live 2026-12-31: VIS-36's `csm worktree db` renamed DB_NAME it never asked for)
+        self.assertEqual((wt / ".env").read_text(),
+                         "REDIS_NAMESPACE=vto:development-SET-14-1\nX=1\nDB_NAME=visited\nREDIS_DB=0\n")
         self.assertNotIn("REDIS_NAMESPACE", (self.repo / ".env").read_text())  # main checkout untouched
 
     def test_profile_check_validates_the_env_recipe(self):

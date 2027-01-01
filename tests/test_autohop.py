@@ -392,9 +392,17 @@ class AttachExit(unittest.TestCase):
         self.agents(nxt, [dict(self.row("a1", "SET-7/2.003: Saves"), state="stopped", status=None),
                           self.row("b2", "SET-7/2.004: Saves")])
         os.environ["FAKE_NEXT_AGENTS"] = str(nxt)
-        out, calls, _ = self.attach()
+        titles = []
+        orig = ccs._set_tab_title
+        ccs._set_tab_title = titles.append
+        try:
+            out, calls, _ = self.attach()
+        finally:
+            ccs._set_tab_title = orig
         # the hopped-away session leaves `claude agents` once its successor runs
         self.assertEqual(calls, ["attach a1", "rm a1", "attach b2"])
+        # the tab is named after each session as it is attached (claude attach blanks it at a hop)
+        self.assertEqual(titles, ["SET-7/2.003: Saves", "SET-7/2.004: Saves"])
 
     def test_a_hop_in_a_worktree_keeps_the_stopped_predecessor(self):
         # `claude rm` deletes a session's worktree: never for a session that runs in one

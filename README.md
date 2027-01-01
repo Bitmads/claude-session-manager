@@ -199,7 +199,9 @@ Set `"worktree": {"database": true, "redis": true}` in the profile to have
 another way, `"worktree": {"env": {"backend/.env": {"REDIS_NAMESPACE":
 "app:development-{ticket}-{n}"}}}` sets those keys in the worktree's own copy of
 each file (`{ticket}`, `{n}` from branch `TICKET/N`, `{name}` = folder name), on
-`csm worktree new` and again on `csm worktree db`.
+`csm worktree new` and again on `csm worktree db`. When a profile has a worktree
+recipe, `csm worktree db` does only what it names (without one: database names
+and Redis DB).
 
 **Next round.** `csm worktree next` refuses with uncommitted files, commits that
 are not pushed or merged, or another process working in the folder; otherwise it

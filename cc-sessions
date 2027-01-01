@@ -3868,9 +3868,16 @@ def cmd_worktree_db(args):
     """csm worktree db [TICKET/N] [DIR] [--create]: own database names and Redis DB number in the
     worktree's env files; --create makes the missing databases (empty) in their Docker container."""
     repo, entry, path, branch = _resolve_worktree("db", args)
-    changed, redis_n, dbs = _setup_worktree_data(repo, path, branch)
-    _print_data_setup(changed, redis_n, dbs)
-    env = (entry.get("worktree") or {}).get("env")
+    recipe = entry.get("worktree") or {}
+    if any(k in recipe for k in ("database", "redis", "env")):  # the profile says what this project wants
+        want_db, want_redis = bool(recipe.get("database")), bool(recipe.get("redis"))
+    else:  # no recipe: both, as asked
+        want_db = want_redis = True
+    changed, redis_n, dbs = {}, None, []
+    if want_db or want_redis:
+        changed, redis_n, dbs = _setup_worktree_data(repo, path, branch, want_db, want_redis)
+        _print_data_setup(changed, redis_n, dbs)
+    env = recipe.get("env")
     if env:
         set_keys = _apply_env_recipe(path, branch, env)
         print("Env keys:  " + ("; ".join(f"{f} ({', '.join(k)})" for f, k in set_keys.items()) or "already set"))
@@ -4697,11 +4704,25 @@ def _typed_exit(path, offset):
     return found, offset + end
 
 
+def _set_tab_title(name):
+    """Name this terminal's tab (PhpStorm, tmux and most terminals read OSC 0). `claude attach`
+    blanks the title when it exits at a hop and sets it again only once the new session is idle,
+    so without this a tab that follows a hop shows its default name ("Local") while the
+    successor works."""
+    clean = re.sub(r'[\x00-\x1f\x7f]', '', str(name))[:200]
+    try:
+        with open('/dev/tty', 'w') as tty:
+            tty.write(f"\x1b]0;{clean}\x07")
+    except OSError:
+        pass  # no terminal (a test, a pipe without a tty): nothing to name
+
+
 def _attach_until_exit(head):
     """Run `claude attach` on head until the user leaves it. True when /exit was typed in it: Claude
     then shows its agent view and the session keeps running, so csm closes that view itself."""
     path = _session_transcript(head.get('sessionId'))
     offset = path.stat().st_size if path else 0  # a successor's transcript may not exist yet
+    _set_tab_title(head.get('name') or head['id'])
     proc = subprocess.Popen(['claude', 'attach', head['id']])
     typed = False
     while proc.poll() is None and not typed:
